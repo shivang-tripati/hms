@@ -1,10 +1,17 @@
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb } from "@/lib/tenancy/repository";
 import logger from "@/lib/logger";
 
 export async function GET() {
     try {
-        console.log("[GET /api/dashboard] Starting fetching stats...");
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
+                        console.log("[GET /api/dashboard] Starting fetching stats...");
         const now = new Date();
         const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
         const nextWeek = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 7));
@@ -24,22 +31,22 @@ export async function GET() {
             expiringBookings,
             upcomingTasks,
         ] = await Promise.all([
-            prisma.holding.count().catch((err: Error) => { console.error("Error in totalHoldings:", err); throw err; }),
-            prisma.client.count().catch((err: Error) => { console.error("Error in totalClients:", err); throw err; }),
-            prisma.booking.count({
+            scoped.holding.count().catch((err: Error) => { console.error("Error in totalHoldings:", err); throw err; }),
+            scoped.client.count().catch((err: Error) => { console.error("Error in totalClients:", err); throw err; }),
+            scoped.booking.count({
                 where: {
                     status: { in: ["CONFIRMED", "ACTIVE"] },
                 },
             }).catch((err: Error) => { console.error("Error in activeBookings:", err); throw err; }),
-            prisma.invoice.aggregate({
+            scoped.invoice.aggregate({
                 _sum: { totalAmount: true },
                 where: {
                     invoiceDate: { gte: startOfMonth, lte: endOfMonth },
                     status: { not: "CANCELLED" },
                 },
             }).catch((err: Error) => { console.error("Error in monthlyRevenueAgg:", err); throw err; }),
-            prisma.task.count({ where: { status: { in: ["PENDING", "IN_PROGRESS"] } } }).catch((err: Error) => { console.error("Error in pendingTasks:", err); throw err; }),
-            prisma.booking.findMany({
+            scoped.task.count({ where: { status: { in: ["PENDING", "IN_PROGRESS"] } } }).catch((err: Error) => { console.error("Error in pendingTasks:", err); throw err; }),
+            scoped.booking.findMany({
                 take: 5,
                 orderBy: { createdAt: "desc" },
                 include: {
@@ -47,7 +54,7 @@ export async function GET() {
                     holding: { select: { code: true, name: true } },
                 },
             }).catch((err: Error) => { console.error("Error in recentBookings:", err); throw err; }),
-            prisma.booking.findMany({
+            scoped.booking.findMany({
                 where: {
                     endDate: { gte: today, lte: nextWeek },
                     status: { in: ["CONFIRMED", "ACTIVE"] },
@@ -59,7 +66,7 @@ export async function GET() {
                     holding: { select: { code: true } },
                 },
             }).catch((err: Error) => { console.error("Error in expiringBookings:", err); throw err; }),
-            prisma.task.findMany({
+            scoped.task.findMany({
                 where: {
                     scheduledDate: {
                         gte: today,
@@ -80,6 +87,8 @@ export async function GET() {
             ? Number(monthlyRevenueAgg._sum.totalAmount)
             : 0;
 
+    // Phase 3J Step 2: recent bookings/tasks include nested client/holding.
+    assertTenantOwnedTree({ recentBookings, expiringBookings, upcomingTasks }, ctx);
         return NextResponse.json({
             totalHoldings,
             totalClients,
@@ -91,6 +100,8 @@ export async function GET() {
             upcomingTasks,
         });
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/dashboard] Fatal error:", error);
         return NextResponse.json({ error: "Failed to fetch dashboard stats" }, { status: 500 });
     }

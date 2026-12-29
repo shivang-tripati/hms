@@ -67,7 +67,13 @@ stash.patch
 *.tsbuildinfo
 next-env.d.ts
 
+# migration-safety artifacts (generated baselines / rehearsal outputs)
+/.migration-safety/
+
 /src/generated/prisma
 /logs
 *.log
 *.gz
+
+# Phase 3G: private upload storage + legacy quarantine are never served or committed.
+/storage

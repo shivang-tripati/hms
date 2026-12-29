@@ -1,17 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb } from "@/lib/tenancy/repository";
+import { assertTenantReferences } from "@/lib/tenancy/relations";
 import { taskSchema } from "@/lib/validations";
+import { findTenantUser } from "@/lib/tenancy/user-admin";
 
 export async function GET() {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        const scoped = tenantDb(ctx);
 
-        const role = session.user?.role;
-        const userId = session.user?.id;
+        const role = ctx.role;
+        const userId = ctx.userId;
 
-        const tasks = await prisma.task.findMany({
+        const tasks = await scoped.task.findMany({
             where: role === "STAFF" ? { assignedToId: userId } : {},
             orderBy: { createdAt: "desc" },
             include: {
@@ -40,8 +43,16 @@ export async function GET() {
             return NextResponse.json(safeTasks);
         }
 
+        // Phase 3J Step 2: nested tenant-owned relations are not filtered
+
+        // by the root predicate; refuse to emit a mixed tree.
+
+        assertTenantOwnedTree(tasks, ctx);
+
         return NextResponse.json(tasks);
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/tasks]", error);
         return NextResponse.json({ error: "Failed to fetch tasks" }, { status: 500 });
     }
@@ -49,8 +60,11 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const body = await request.json();
         const parsed = taskSchema.parse(body);
@@ -63,7 +77,7 @@ export async function POST(request: NextRequest) {
             if (!holdingId) {
                 return NextResponse.json({ error: "Holding ID is required for installation tasks" }, { status: 400 });
             }
-            const holding = await prisma.holding.findUnique({
+            const holding = await scoped.holding.findUnique({
                 where: { id: holdingId },
                 select: { status: true }
             });
@@ -75,13 +89,23 @@ export async function POST(request: NextRequest) {
         // For MOUNTING, auto-derive holdingId from the booking
         let derivedHoldingId = holdingId || null;
         if (parsed.taskType === "MOUNTING" && bookingId) {
-            const booking = await prisma.booking.findUnique({
+            const booking = await scoped.booking.findUnique({
                 where: { id: bookingId },
                 select: { holdingId: true },
             });
-            if (booking) {
-                derivedHoldingId = booking.holdingId;
+            if (!booking) {
+                return NextResponse.json({ error: "Booking not found" }, { status: 400 });
             }
+            derivedHoldingId = booking.holdingId;
+        }
+
+        await assertTenantReferences(ctx, [
+            ...(derivedHoldingId ? [{ model: "holding", id: derivedHoldingId, label: "Holding" }] : []),
+            ...(bookingId ? [{ model: "booking", id: bookingId, label: "Booking" }] : []),
+            ...(advertisementId ? [{ model: "advertisement", id: advertisementId, label: "Advertisement" }] : []),
+        ], scoped);
+        if (assignedTo && !(await findTenantUser(assignedTo, ctx.organizationId))) {
+            return NextResponse.json({ error: "Assigned user not found" }, { status: 400 });
         }
 
         // For RELOCATION or INSTALLATION, embed proposed new location into notes if provided
@@ -92,7 +116,7 @@ export async function POST(request: NextRequest) {
             notesWithLocation = otherData.notes ? `${otherData.notes}\n${locationNote}` : locationNote;
         }
 
-        const task = await prisma.task.create({
+        const task = await scoped.task.create({
             data: {
                 ...otherData,
                 notes: notesWithLocation,
@@ -101,15 +125,20 @@ export async function POST(request: NextRequest) {
                 bookingId: bookingId || null,
                 advertisementId: advertisementId || null,
                 completedDate: completedDate || null,
+                // Phase 3U-P2: tasks.tenantId is NOT NULL. The scoped delegate
+                // stamps the active tenant; stating it keeps the write explicit.
+                tenantId: ctx.organizationId,
             },
         });
 
         return NextResponse.json(task, { status: 201 });
     } catch (error: any) {
-        console.error("[POST /api/tasks]", error);
         if (error?.name === "ZodError") {
             return NextResponse.json({ error: error.errors }, { status: 400 });
         }
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
+        console.error("[POST /api/tasks]", error);
         return NextResponse.json({ error: "Failed to create task" }, { status: 500 });
     }
 }

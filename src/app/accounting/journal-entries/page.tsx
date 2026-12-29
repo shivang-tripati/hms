@@ -23,9 +23,7 @@ const sourceColors: Record<string, string> = {
     MANUAL: "bg-gray-100 text-gray-800 dark:bg-gray-900/30 dark:text-gray-400",
 };
 
-import { auth } from "@/auth";
-import { redirect } from "next/navigation";
-import { UserRole } from "@prisma/client";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
 
 import { JournalFilters } from "./journal-filters";
 
@@ -37,10 +35,7 @@ export default async function JournalEntriesPage({
     const filters = await searchParams;
     const { fromDate, toDate } = filters;
 
-    const session = await auth();
-    if (session?.user?.role !== UserRole.ADMIN) {
-        redirect("/login");
-    }
+    await requireTenantAdminPage();
 
     const params = new URLSearchParams();
     if (fromDate) params.append("fromDate", fromDate);

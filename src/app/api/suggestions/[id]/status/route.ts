@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { tenantDb } from "@/lib/tenancy/repository";
 
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
         const body = await request.json();
@@ -15,13 +18,15 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
             return NextResponse.json({ error: "Invalid status" }, { status: 400 });
         }
 
-        const suggestion = await prisma.locationSuggestion.update({
+        const suggestion = await scoped.locationSuggestion.update({
             where: { id },
             data: { status },
         });
 
         return NextResponse.json(suggestion);
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[PUT /api/suggestions/[id]/status]", error);
         return NextResponse.json({ error: "Failed to update suggestion status" }, { status: 500 });
     }

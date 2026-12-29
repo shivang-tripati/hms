@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb } from "@/lib/tenancy/repository";
 import { LedgerType } from "@prisma/client";
 
 interface TrialBalanceRow {
@@ -16,7 +18,12 @@ interface TrialBalanceRow {
 
 export async function GET(request: NextRequest) {
     try {
-        const { searchParams } = new URL(request.url);
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
+                const { searchParams } = new URL(request.url);
         const fromDate = searchParams.get("fromDate");
         const toDate = searchParams.get("toDate");
         const asOfDate = searchParams.get("asOfDate");
@@ -51,7 +58,7 @@ export async function GET(request: NextRequest) {
         }
 
         // Get all non-group ledgers
-        const ledgers = await (prisma as any).ledger.findMany({
+        const ledgers = await scoped.ledger.findMany({
             where: { isGroup: false },
             orderBy: [{ type: "asc" }, { name: "asc" }],
             include: {
@@ -65,7 +72,7 @@ export async function GET(request: NextRequest) {
         let totalCredit = 0;
 
         for (const ledger of ledgers) {
-            const agg = await (prisma as any).journalLine.aggregate({
+            const agg = await scoped.journalLine.aggregate({
                 where: {
                     ledgerId: ledger.id,
                     journal: dateFilter,
@@ -104,6 +111,8 @@ export async function GET(request: NextRequest) {
             });
         }
 
+    // Phase 3J Step 2: nested ledger rows must belong to this tenant.
+    assertTenantOwnedTree(ledgers, ctx);
         return NextResponse.json({
             rows: trialBalanceRows,
             totals: {
@@ -113,6 +122,8 @@ export async function GET(request: NextRequest) {
             },
         });
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/accounting/reports/trial-balance]", error);
         return NextResponse.json({ error: "Failed to generate trial balance" }, { status: 500 });
     }

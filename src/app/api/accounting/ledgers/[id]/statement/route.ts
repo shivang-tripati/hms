@@ -1,12 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb } from "@/lib/tenancy/repository";
 
 export async function GET(
     request: NextRequest,
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
-        const { id } = await params;
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
+                const { id } = await params;
         const { searchParams } = new URL(request.url);
         const startDateStr = searchParams.get("startDate");
         const endDateStr = searchParams.get("endDate");
@@ -30,10 +37,14 @@ export async function GET(
         }
 
         // Fetch the ledger to determine its type
-        const ledger = await prisma.ledger.findUnique({
+        const ledger = await scoped.ledger.findUnique({
             where: { id },
             select: { id: true, name: true, code: true, type: true, isGroup: true },
         });
+
+        // Phase 3J Step 2: nested relations must belong to this tenant.
+
+        assertTenantOwnedTree(ledger, ctx);
 
         if (!ledger) {
             return NextResponse.json({ error: "Ledger not found" }, { status: 404 });
@@ -41,7 +52,7 @@ export async function GET(
 
         // ── Step A: Opening Balance ───────────────────────────────────────
         // Aggregate all POSTED journal lines for this ledger BEFORE the start date
-        const openingAgg = await prisma.journalLine.aggregate({
+        const openingAgg = await scoped.journalLine.aggregate({
             where: {
                 ledgerId: id,
                 journal: {
@@ -66,7 +77,7 @@ export async function GET(
         openingBalance = Math.round(openingBalance * 100) / 100;
 
         // ── Step B: Transactions in Period ────────────────────────────────
-        const transactions = await prisma.journalLine.findMany({
+        const transactions = await scoped.journalLine.findMany({
             where: {
                 ledgerId: id,
                 journal: {
@@ -115,6 +126,8 @@ export async function GET(
             endDate: endDateStr,
         });
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/accounting/ledgers/[id]/statement]", error);
         return NextResponse.json({ error: "Failed to fetch ledger statement" }, { status: 500 });
     }

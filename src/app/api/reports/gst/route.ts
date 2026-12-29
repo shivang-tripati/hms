@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { format } from "date-fns";
 import { auth } from "@/auth";
-import { prisma } from "@/lib/db";
+import { tenantDb } from "@/lib/tenancy/repository";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
 import type { GstReportRow } from "@/lib/report-types";
 
 const REPORTABLE_INVOICE_STATUSES = ["SENT", "PAID", "PARTIALLY_PAID", "OVERDUE"] as const;
@@ -46,13 +48,20 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const [settings, invoices] = await Promise.all([
-      prisma.companySettings.findFirst({
-        select: {
-          state: true,
-        },
+    const ctx = await requireActiveTenant();
+    if (!isTenantAdmin(ctx)) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    const scoped = tenantDb(ctx);
+            const [settings, invoices] = await Promise.all([
+      // Phase 3A: tenant-scoped settings.
+      scoped.companySettings.findFirst({
+        select: { state: true },
       }),
-      prisma.invoice.findMany({
+      // Phase 3B Slice 0B: the invoice query was global, so another tenant's
+      // invoices appeared in this tenant's GST report and totals. The tenant
+      // predicate is added server-side and cannot be removed by query params.
+      scoped.invoice.findMany({
         where: {
           status: { in: [...REPORTABLE_INVOICE_STATUSES] },
           invoiceDate: {
@@ -139,8 +148,13 @@ export async function GET(request: NextRequest) {
       }),
     );
 
+    // Phase 3D Slice 2: the invoice set is tenant-scoped; nested client and
+    // item rows are verified before the totals are computed.
+    assertTenantOwnedTree(invoices, ctx);
     return NextResponse.json(rows);
   } catch (error) {
+    const handled = errorResponse(error);
+    if (handled.status < 500) return handled;
     console.error("[GET /api/reports/gst]", error);
     return NextResponse.json(
       { error: "Failed to fetch GST report" },

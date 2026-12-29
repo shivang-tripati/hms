@@ -1,14 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
 import { auth } from "@/auth";
 import { receiptSchema } from "@/lib/validations";
 import { createReceiptJournal } from "@/lib/accounting";
 import logger from "@/lib/logger";
 import { withErrorHandling } from "@/lib/api-wrapper";
-import { UserRole } from "@prisma/client";
+import { requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb, tenantTransaction } from "@/lib/tenancy/repository";
+import { assertTenantReferences, receiptRelations } from "@/lib/tenancy/relations";
 
 export const GET = withErrorHandling(async () => {
-    const receipts = await prisma.receipt.findMany({
+    // Phase 3B: tenant-scoped list.
+        const ctx = await requireActiveTenant();
+        const scoped = tenantDb(ctx);
+        const receipts = await scoped.receipt.findMany({
         orderBy: { receiptDate: "desc" },
         include: {
             client: true,
@@ -17,17 +22,27 @@ export const GET = withErrorHandling(async () => {
             journalEntry: { select: { id: true, entryNumber: true, status: true } },
         },
     });
+    // Phase 3D Slice 2: verify nested client/invoice rows before returning.
+    assertTenantOwnedTree(receipts, ctx);
     return NextResponse.json(receipts);
-}, { allowedRoles: [UserRole.ADMIN] });
+}, { allowedTenantRoles: ["OWNER", "ADMIN"] });
 
 export const POST = withErrorHandling(async (request: NextRequest) => {
+    const ctx = await requireActiveTenant();
     const session = await auth();
     const userId = (session as any).user?.id;
-    const body = await request.json();
+        const body = await request.json();
     const parsed = receiptSchema.parse(body);
 
+        // ── Slice 4: client, invoice and ledger must all be in this tenant ──
+        await assertTenantReferences(ctx, receiptRelations({
+            clientId: parsed.clientId,
+            invoiceId: parsed.invoiceId,
+            cashBankLedgerId: parsed.cashBankLedgerId,
+        }));
+
         // Validate that the selected ledger is a cash or bank ledger
-        const cashBankLedger = await prisma.ledger.findUnique({
+        const cashBankLedger = await tenantDb(ctx).ledger.findUnique({
             where: { id: parsed.cashBankLedgerId },
         });
 
@@ -42,12 +57,19 @@ export const POST = withErrorHandling(async (request: NextRequest) => {
             );
         }
 
-        const receipt = await prisma.$transaction(async (tx) => {
-            // 1. Create Receipt
-            const newReceipt = await tx.receipt.create({ data: parsed as any });
+        const receipt = await tenantTransaction(ctx, async (tx) => {
+// Phase 3L: `tx` is the tenant-scoped transaction client; the raw Prisma
+    // client is no longer reachable from here.
 
-            // 2. Update Invoice Paid Amount & Status
-            const invoice = await tx.invoice.findUnique({ where: { id: parsed.invoiceId } });
+            // 1. Create Receipt (tenantId stamped by the wrapper)
+            const newReceipt = await tx.receipt.create({
+                data: parsed as never,
+            });
+
+            // 2. Update Invoice Paid Amount & Status (tenant-scoped)
+            const invoice = await tx.invoice.findFirst({
+                where: { id: parsed.invoiceId },
+            });
             if (!invoice) throw new Error("Invoice not found");
 
             const newPaidAmount = Number(invoice.paidAmount) + parsed.amount;
@@ -79,10 +101,10 @@ export const POST = withErrorHandling(async (request: NextRequest) => {
             });
 
             // Auto-create journal entry (mandatory for receipts)
-            await createReceiptJournal(newReceipt.id, tx);
+            await createReceiptJournal(newReceipt.id, tx, ctx);
 
             return newReceipt;
         });
 
     return NextResponse.json(receipt, { status: 201 });
-}, { allowedRoles: [UserRole.ADMIN] });
+}, { allowedTenantRoles: ["OWNER", "ADMIN"] });

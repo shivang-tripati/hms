@@ -5,11 +5,11 @@ import { TaskTable } from "@/components/tasks/task-table";
 import { Button } from "@/components/ui/button";
 import { Plus, ClipboardList } from "lucide-react";
 import Link from "next/link";
-import { auth } from "@/auth";
+import { requireTenantPage } from "@/lib/tenancy/page";
 
 export default async function TasksPage() {
-    const session = await auth();
-    const role = session?.user?.role;
+    const ctx = await requireTenantPage();
+    const isStaff = ctx.role === "STAFF";
 
     const tasks = await apiFetch<any[]>("/api/tasks");
 
@@ -17,10 +17,10 @@ export default async function TasksPage() {
         <div className="space-y-6">
             <PageHeader
                 title="Tasks"
-                description={role === "STAFF" ? "Your assigned tasks and actions." : "Manage installations, mounting, and maintenance."}
+                description={isStaff ? "Your assigned tasks and actions." : "Manage installations, mounting, and maintenance."}
                 icon={ClipboardList}
             >
-                {role === "ADMIN" && (
+                {!isStaff && (
                     <Button asChild className="w-full sm:w-auto">
                         <Link href="/tasks/new">
                             <Plus className="mr-2 h-4 w-4" /> New Task
@@ -28,7 +28,7 @@ export default async function TasksPage() {
                     </Button>
                 )}
             </PageHeader>
-            <TaskTable tasks={tasks} role={role} />
+            <TaskTable tasks={tasks} role={isStaff ? "STAFF" : "ADMIN"} />
         </div>
     );
 }

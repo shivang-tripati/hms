@@ -1,34 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
-import { citySchema } from "@/lib/validations";
+import { errorResponse, requireActiveTenant, sharedMasterDataWriteForbidden } from "@/lib/tenancy/route";
 
 export async function GET(request: NextRequest) {
     try {
+        await requireActiveTenant();
         const fetchAll = request.nextUrl.searchParams.get("all") === "true";
         const whereClause = fetchAll ? {} : { isActive: true };
         const cities = await prisma.city.findMany({ where: whereClause, orderBy: { name: "asc" } });
         return NextResponse.json(cities);
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/master-data/cities]", error);
         return NextResponse.json({ error: "Failed to fetch cities" }, { status: 500 });
     }
 }
 
-export async function POST(request: NextRequest) {
+export async function POST() {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-        const body = await request.json();
-        const parsed = citySchema.parse(body);
-        const city = await prisma.city.create({ data: parsed });
-        return NextResponse.json(city, { status: 201 });
-    } catch (error: any) {
-        console.error("[POST /api/master-data/cities]", error);
-        if (error?.name === "ZodError") {
-            return NextResponse.json({ error: error.errors }, { status: 400 });
-        }
-        return NextResponse.json({ error: "Failed to create city" }, { status: 500 });
+        await requireActiveTenant();
+        return sharedMasterDataWriteForbidden();
+    } catch (error) {
+        return errorResponse(error);
     }
 }

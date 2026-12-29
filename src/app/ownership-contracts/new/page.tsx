@@ -6,15 +6,10 @@ import { PlusCircle } from "lucide-react";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-import { auth } from "@/auth";
-import { redirect } from "next/navigation";
-import { UserRole } from "@prisma/client";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
 
 export default async function NewContractPage() {
-    const session = await auth();
-    if (session?.user?.role !== UserRole.ADMIN) {
-        redirect("/login");
-    }
+    await requireTenantAdminPage();
 
     const [holdings, vendors] = await Promise.all([
         apiFetch<any[]>("/api/holdings"),

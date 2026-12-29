@@ -6,6 +6,100 @@ datasource db {
   provider = "postgresql"
 }
 
+/// Tenancy hierarchy (Phase 2). One self-referencing model covers both direct
+/// tenants and reseller-owned tenants, so no resellerId column is needed on
+/// tenant-owned business tables.
+///
+/// Hierarchy rules (enforced in src/lib/tenancy/organization.ts; the CHECK
+/// constraint below only covers the purely intra-row cases):
+///   TENANT    + parentId = null            -> direct tenant
+///   TENANT    + parentId = RESELLER id     -> reseller-owned tenant
+///   RESELLER  + parentId = null            -> top-level reseller
+///   TENANT    owning another TENANT        -> rejected
+///   RESELLER  owning another RESELLER      -> rejected
+model Organization {
+  id        String             @id @default(cuid())
+  name      String
+  slug      String             @unique
+  type      OrganizationType
+  status    OrganizationStatus @default(ACTIVE)
+  parentId  String?
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+
+  parent   Organization?  @relation("OrganizationHierarchy", fields: [parentId], references: [id])
+  children Organization[] @relation("OrganizationHierarchy")
+
+  memberships OrganizationMembership[]
+
+  // Tenant-owned back-references (all optional: tenantId is nullable during
+  // the expand-and-backfill window).
+  holdings            Holding[]
+  holdingPhotos       HoldingPhoto[]
+  ownershipContracts  OwnershipContract[]
+  clients             Client[]
+  bookings            Booking[]
+  advertisements      Advertisement[]
+  tasks               Task[]
+  taskExecutions      TaskExecution[]
+  taskExecutionPhotos TaskExecutionPhoto[]
+  inspections         Inspection[]
+  inspectionPhotos    InspectionPhoto[]
+  maintenanceRecords  MaintenanceRecord[]
+  invoices            Invoice[]
+  invoiceItems        InvoiceItem[]
+  receipts            Receipt[]
+  ledgers             Ledger[]
+  journalEntries      JournalEntry[]
+  journalLines        JournalLine[]
+  vendors             Vendor[]
+  payments            Payment[]
+  locationSuggestions LocationSuggestion[]
+  suggestionPhotos    SuggestionPhoto[]
+  companySettings     CompanySettings[]
+
+  @@index([parentId])
+  @@index([type, status])
+  @@map("organizations")
+}
+
+/// Links a User to an Organization with a role scoped to that organization.
+/// The legacy User.role (ADMIN/STAFF) is preserved untouched for backwards
+/// compatibility; this table is additive and currently read only by the
+/// tenant-context resolver.
+model OrganizationMembership {
+  id             String         @id @default(cuid())
+  userId         String
+  organizationId String
+  role           MembershipRole
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId])
+  @@index([userId])
+  @@map("organization_memberships")
+}
+
+enum OrganizationType {
+  RESELLER
+  TENANT
+}
+
+enum OrganizationStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum MembershipRole {
+  OWNER
+  ADMIN
+  STAFF
+}
+
 model City {
   id                  String               @id @default(cuid())
   name                String
@@ -75,7 +169,9 @@ model Holding {
   updatedAt          DateTime            @updatedAt
   assetType          AssetType           @default(RENTED)
   vendorId           String?
+  tenantId           String
   bookings           Booking[]
+  tenant             Organization?       @relation(fields: [tenantId], references: [id])
   city               City                @relation(fields: [cityId], references: [id])
   holdingType        HoldingType         @relation(fields: [holdingTypeId], references: [id])
   hsnCode            HsnCode             @relation(fields: [hsnCodeId], references: [id])
@@ -90,22 +186,26 @@ model Holding {
 
   @@index([status])
   @@index([cityId])
+  @@index([tenantId])
   @@map("holdings")
 }
 
 model HoldingPhoto {
-  id                 String   @id @default(cuid())
+  id                 String        @id @default(cuid())
   url                String
   uploadedByUserName String?
   uploadedById       String?
-  uploadedBy         User?    @relation("HoldingPhotos", fields: [uploadedById], references: [id], onDelete: SetNull)
-  latitude           Decimal? @db.Decimal(10, 7)
-  longitude          Decimal? @db.Decimal(10, 7)
+  uploadedBy         User?         @relation("HoldingPhotos", fields: [uploadedById], references: [id], onDelete: SetNull)
+  latitude           Decimal?      @db.Decimal(10, 7)
+  longitude          Decimal?      @db.Decimal(10, 7)
   locationText       String?
-  createdAt          DateTime @default(now())
+  createdAt          DateTime      @default(now())
   holdingId          String
-  holding            Holding  @relation(fields: [holdingId], references: [id], onDelete: Cascade)
+  tenantId        String   // Phase 3J Step 4: proven-ready group, converted to NOT NULL
+  holding            Holding       @relation(fields: [holdingId], references: [id], onDelete: Cascade)
+  tenant             Organization? @relation(fields: [tenantId], references: [id])
 
+  @@index([tenantId])
   @@map("holding_photos")
 }
 
@@ -121,19 +221,26 @@ model OwnershipContract {
   status          ContractStatus @default(ACTIVE)
   notes           String?
   holdingId       String
+  tenantId        String   
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
   agreementUrl    String?
   vendorId        String?
   holding         Holding        @relation(fields: [holdingId], references: [id])
   vendor          Vendor?        @relation("VendorContracts", fields: [vendorId], references: [id])
+  tenant          Organization?  @relation(fields: [tenantId], references: [id])
 
   @@index([vendorId, holdingId, status])
+  @@index([tenantId])
+  // Phase 3M: composite-key prerequisite for tenant-scoped
+  // foreign keys. Additive only: \id\ is already the primary key,
+  // so (tenantId, id) can never duplicate existing data.
+  @@unique([tenantId, id])
   @@map("ownership_contracts")
 }
 
 model Client {
-  id                   String    @id @default(cuid())
+  id                   String        @id @default(cuid())
   name                 String
   contactPerson        String
   email                String?
@@ -141,19 +248,22 @@ model Client {
   gstNumber            String?
   panNumber            String?
   address              String
-  isActive             Boolean   @default(true)
+  isActive             Boolean       @default(true)
   cityId               String?
-  createdAt            DateTime  @default(now())
-  updatedAt            DateTime  @updatedAt
+  createdAt            DateTime      @default(now())
+  updatedAt            DateTime      @updatedAt
   ledgerId             String?
+  tenantId             String   // Phase 3U-P4: NOT NULL; every write path stamps an owner
   agreementDocumentUrl String?
   kycDocumentUrl       String?
   bookings             Booking[]
-  city                 City?     @relation(fields: [cityId], references: [id])
-  ledger               Ledger?   @relation(fields: [ledgerId], references: [id])
+  city                 City?         @relation(fields: [cityId], references: [id])
+  ledger               Ledger?       @relation(fields: [ledgerId], references: [id])
+  tenant               Organization  @relation(fields: [tenantId], references: [id])
   invoices             Invoice[]
   receipts             Receipt[]
 
+  @@index([tenantId])
   @@map("clients")
 }
 
@@ -173,9 +283,11 @@ model Booking {
   updatedAt      DateTime        @updatedAt
   freeMountings  Int             @default(0)
   totalMountings Int             @default(0)
+  tenantId       String   // Phase 3U-P3: NOT NULL; every write path stamps an owner
   advertisements Advertisement[]
   client         Client          @relation(fields: [clientId], references: [id])
   holding        Holding         @relation(fields: [holdingId], references: [id])
+  tenant         Organization    @relation(fields: [tenantId], references: [id])
   invoices       Invoice[]
   invoiceItems   InvoiceItem[]
   tasks          Task[]
@@ -185,25 +297,29 @@ model Booking {
   @@index([status])
   @@index([startDate, endDate])
   @@index([createdAt])
+  @@index([tenantId])
   @@map("bookings")
 }
 
 model Advertisement {
-  id                 String    @id @default(cuid())
+  id                 String        @id @default(cuid())
   campaignName       String
   brandName          String
   artworkDescription String?
   artworkUrl         String?
   installationDate   DateTime?
   removalDate        DateTime?
-  status             AdStatus  @default(PENDING)
+  status             AdStatus      @default(PENDING)
   notes              String?
   bookingId          String
-  createdAt          DateTime  @default(now())
-  updatedAt          DateTime  @updatedAt
-  booking            Booking   @relation(fields: [bookingId], references: [id])
+  tenantId           String   
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+  booking            Booking       @relation(fields: [bookingId], references: [id])
+  tenant             Organization? @relation(fields: [tenantId], references: [id])
   tasks              Task[]
 
+  @@index([tenantId])
   @@map("advertisements")
 }
 
@@ -225,11 +341,13 @@ model Task {
   updatedAt       DateTime        @updatedAt
   assignedToId    String?
   bookingId       String?
+  tenantId        String   // Phase 3U-P2: NOT NULL; every write path stamps an owner
   executions      TaskExecution[]
   advertisement   Advertisement?  @relation(fields: [advertisementId], references: [id])
   assignedTo      User?           @relation("AssignedToUser", fields: [assignedToId], references: [id])
   booking         Booking?        @relation(fields: [bookingId], references: [id])
   holding         Holding?        @relation(fields: [holdingId], references: [id])
+  tenant          Organization    @relation(fields: [tenantId], references: [id])
 
   @@index([taskType])
   @@index([status])
@@ -237,6 +355,7 @@ model Task {
   @@index([bookingId])
   @@index([scheduledDate])
   @@index([taskType, status])
+  @@index([tenantId])
   @@map("tasks")
 }
 
@@ -256,10 +375,17 @@ model TaskExecution {
   illuminationOk Boolean?
   structureOk    Boolean?
   visibilityOk   Boolean?
+  tenantId       String   
   performedBy    User                 @relation(fields: [performedById], references: [id])
   task           Task                 @relation(fields: [taskId], references: [id])
+  tenant         Organization?        @relation(fields: [tenantId], references: [id])
   photos         TaskExecutionPhoto[]
 
+  @@index([tenantId])
+  // Phase 3M: composite-key prerequisite for tenant-scoped
+  // foreign keys. Additive only: \id\ is already the primary key,
+  // so (tenantId, id) can never duplicate existing data.
+  @@unique([tenantId, id])
   @@map("task_executions")
 }
 
@@ -275,28 +401,36 @@ model TaskExecutionPhoto {
   locationText       String?
   createdAt          DateTime      @default(now())
   executionId        String
+  tenantId        String   // Phase 3J Step 4: proven-ready group, converted to NOT NULL
   execution          TaskExecution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  tenant             Organization? @relation(fields: [tenantId], references: [id])
 
+  @@index([tenantId])
+  // Phase 3M: composite-key prerequisite for tenant-scoped
+  // foreign keys. Additive only: \id\ is already the primary key,
+  // so (tenantId, id) can never duplicate existing data.
+  @@unique([tenantId, id])
   @@map("task_execution_photos")
 }
 
 model User {
-  id                   String               @id @default(cuid())
-  name                 String?
-  email                String               @unique
-  password             String
-  plainPassword        String?
-  role                 UserRole             @default(STAFF)
-  createdAt            DateTime             @default(now())
-  updatedAt            DateTime             @updatedAt
-  isActive             Boolean              @default(true)
-  taskExecutions       TaskExecution[]
-  assignedTasks        Task[]               @relation("AssignedToUser")
-  holdingPhotos        HoldingPhoto[]       @relation("HoldingPhotos")
-  suggestionPhotos     SuggestionPhoto[]    @relation("SuggestionPhotos")
-  taskExecutionPhotos  TaskExecutionPhoto[] @relation("TaskExecutionPhotos")
-  inspectionPhotos     InspectionPhoto[]    @relation("InspectionPhotos")
-  locationSuggestions  LocationSuggestion[] @relation("SuggestedLocations")
+  id                      String                   @id @default(cuid())
+  name                    String?
+  email                   String                   @unique
+  password                String
+  plainPassword           String?
+  role                    UserRole                 @default(STAFF)
+  createdAt               DateTime                 @default(now())
+  updatedAt               DateTime                 @updatedAt
+  isActive                Boolean                  @default(true)
+  taskExecutions          TaskExecution[]
+  assignedTasks           Task[]                   @relation("AssignedToUser")
+  holdingPhotos           HoldingPhoto[]           @relation("HoldingPhotos")
+  suggestionPhotos        SuggestionPhoto[]        @relation("SuggestionPhotos")
+  taskExecutionPhotos     TaskExecutionPhoto[]     @relation("TaskExecutionPhotos")
+  inspectionPhotos        InspectionPhoto[]        @relation("InspectionPhotos")
+  locationSuggestions     LocationSuggestion[]     @relation("SuggestedLocations")
+  organizationMemberships OrganizationMembership[]
 
   @@map("users")
 }
@@ -311,28 +445,42 @@ model Inspection {
   visibilityOk   Boolean           @default(true)
   remarks        String?
   holdingId      String
+  tenantId       String   
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
   photos         InspectionPhoto[]
   holding        Holding           @relation(fields: [holdingId], references: [id])
+  tenant         Organization    @relation(fields: [tenantId], references: [id])
 
+  @@index([tenantId])
+  // Phase 3M: composite-key prerequisite for tenant-scoped
+  // foreign keys. Additive only: \id\ is already the primary key,
+  // so (tenantId, id) can never duplicate existing data.
+  @@unique([tenantId, id])
   @@map("inspections")
 }
 
 model InspectionPhoto {
-  id                 String     @id @default(cuid())
+  id                 String        @id @default(cuid())
   url                String
   caption            String?
   uploadedByUserName String?
   uploadedById       String?
-  uploadedBy         User?      @relation("InspectionPhotos", fields: [uploadedById], references: [id], onDelete: SetNull)
-  latitude           Decimal?   @db.Decimal(10, 7)
-  longitude          Decimal?   @db.Decimal(10, 7)
+  uploadedBy         User?         @relation("InspectionPhotos", fields: [uploadedById], references: [id], onDelete: SetNull)
+  latitude           Decimal?      @db.Decimal(10, 7)
+  longitude          Decimal?      @db.Decimal(10, 7)
   locationText       String?
-  createdAt          DateTime   @default(now())
+  createdAt          DateTime      @default(now())
   inspectionId       String
-  inspection         Inspection @relation(fields: [inspectionId], references: [id], onDelete: Cascade)
+  tenantId        String   // Phase 3J Step 4: proven-ready group, converted to NOT NULL
+  inspection         Inspection    @relation(fields: [inspectionId], references: [id], onDelete: Cascade)
+  tenant             Organization? @relation(fields: [tenantId], references: [id])
 
+  @@index([tenantId])
+  // Phase 3M: composite-key prerequisite for tenant-scoped
+  // foreign keys. Additive only: \id\ is already the primary key,
+  // so (tenantId, id) can never duplicate existing data.
+  @@unique([tenantId, id])
   @@map("inspection_photos")
 }
 
@@ -346,14 +494,17 @@ model MaintenanceRecord {
   status          MaintenanceStatus @default(COMPLETED)
   notes           String?
   holdingId       String
+  tenantId        String   
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
   holding         Holding           @relation(fields: [holdingId], references: [id])
+  tenant          Organization    @relation(fields: [tenantId], references: [id])
 
   @@index([holdingId])
   @@index([status])
   @@index([performedDate])
   @@index([maintenanceType])
+  @@index([tenantId])
   @@map("maintenance_records")
 }
 
@@ -379,40 +530,46 @@ model Invoice {
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
   journalEntryId String?
+  tenantId       String        // Phase 3U-P5: NOT NULL; every write path stamps an owner
   items          InvoiceItem[]
   booking        Booking       @relation(fields: [bookingId], references: [id])
   client         Client        @relation(fields: [clientId], references: [id])
   hsnCode        HsnCode       @relation(fields: [hsnCodeId], references: [id])
   journalEntry   JournalEntry? @relation(fields: [journalEntryId], references: [id])
+  tenant         Organization  @relation(fields: [tenantId], references: [id])
   receipts       Receipt[]
 
   @@index([clientId])
   @@index([bookingId])
   @@index([status])
   @@index([invoiceDate])
+  @@index([tenantId])
   @@map("invoices")
 }
 
 model InvoiceItem {
-  id                  String   @id @default(cuid())
+  id                  String        @id @default(cuid())
   invoiceId           String
   bookingId           String?
   description         String
   hsnCodeId           String
-  quantity            Decimal  @db.Decimal(10, 2)
-  rate                Decimal  @db.Decimal(12, 2)
-  amount              Decimal  @db.Decimal(12, 2)
-  gstRate             Decimal  @db.Decimal(5, 2)
-  gstAmount           Decimal  @db.Decimal(12, 2)
-  total               Decimal  @db.Decimal(12, 2)
+  quantity            Decimal       @db.Decimal(10, 2)
+  rate                Decimal       @db.Decimal(12, 2)
+  amount              Decimal       @db.Decimal(12, 2)
+  gstRate             Decimal       @db.Decimal(5, 2)
+  gstAmount           Decimal       @db.Decimal(12, 2)
+  total               Decimal       @db.Decimal(12, 2)
   invoiceItemMetadata Json?
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
-  booking             Booking? @relation(fields: [bookingId], references: [id])
-  hsnCode             HsnCode  @relation(fields: [hsnCodeId], references: [id])
-  invoice             Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  tenantId            String   
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+  booking             Booking?      @relation(fields: [bookingId], references: [id])
+  hsnCode             HsnCode       @relation(fields: [hsnCodeId], references: [id])
+  invoice             Invoice       @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  tenant              Organization? @relation(fields: [tenantId], references: [id])
 
   @@index([bookingId])
+  @@index([tenantId])
   @@map("invoice_items")
 }
 
@@ -429,44 +586,54 @@ model Receipt {
   createdAt        DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
   cashBankLedgerId String
+  tenantId         String        // Phase 3U-P6: NOT NULL; every write path stamps an owner
   journalEntryId   String?
   cashBankLedger   Ledger        @relation("ReceiptCashBankLedger", fields: [cashBankLedgerId], references: [id])
   client           Client        @relation(fields: [clientId], references: [id])
   invoice          Invoice       @relation(fields: [invoiceId], references: [id])
   journalEntry     JournalEntry? @relation(fields: [journalEntryId], references: [id])
+  tenant           Organization  @relation(fields: [tenantId], references: [id])
 
+  @@index([tenantId])
   @@map("receipts")
 }
 
 model Ledger {
-  id              String        @id @default(cuid())
-  name            String        
-  code            String        @unique
-  type            LedgerType
-  isGroup         Boolean       @default(false)
-  parentId        String?
-  isCash          Boolean       @default(false)
-  isBank          Boolean       @default(false)
-  isReceivable    Boolean       @default(false)
-  isPayable       Boolean       @default(false)
-  isRevenue       Boolean       @default(false)
-  isTaxOutput     Boolean       @default(false)
-  isTaxInput      Boolean       @default(false)
-  isSystemLedger  Boolean       @default(false)
-  isActive        Boolean       @default(true)
-  path            String?
-  level           Int           @default(0)
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
-  clients         Client[]
-  journalLines    JournalLine[]
-  parent          Ledger?       @relation("LedgerParent", fields: [parentId], references: [id])
-  children        Ledger[]      @relation("LedgerParent")
-  paymentCashBank Payment[]     @relation("PaymentCashBankLedger")
-  receiptCashBank Receipt[]     @relation("ReceiptCashBankLedger")
+  id                String        @id @default(cuid())
+  name              String
+  code              String
+  type              LedgerType
+  isGroup           Boolean       @default(false)
+  parentId          String?
+  isCash            Boolean       @default(false)
+  isBank            Boolean       @default(false)
+  isReceivable      Boolean       @default(false)
+  isPayable         Boolean       @default(false)
+  isRevenue         Boolean       @default(false)
+  isTaxOutput       Boolean       @default(false)
+  isTaxInput        Boolean       @default(false)
+  isSystemLedger    Boolean       @default(false)
+  isActive          Boolean       @default(true)
+  path              String?
+  level             Int           @default(0)
+  tenantId          String        // Phase 3U-P7: NOT NULL; every write path stamps an owner
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  clients           Client[]
+  journalLines      JournalLine[]
+  parent            Ledger?       @relation("LedgerParent", fields: [parentId], references: [id])
+  children          Ledger[]      @relation("LedgerParent")
+  tenant            Organization  @relation(fields: [tenantId], references: [id])
+  paymentCashBank   Payment[]     @relation("PaymentCashBankLedger")
+  receiptCashBank   Receipt[]     @relation("ReceiptCashBankLedger")
   vendors           Vendor[]      @relation("VendorLedger")
   liabilityPayments Payment[]     @relation("OtherLiabilityLedger")
 
+  @@index([tenantId])
+  // Phase 3E Slice 5/7: codes are unique PER TENANT. A global unique on `code`
+  // made it impossible for a second tenant to create its own system accounts
+  // (SYS-SALES, SYS-CASH, ...), because those ledgers are tenant-owned rows.
+  @@unique([tenantId, code], map: "Ledger_tenantId_code_key")
   @@map("ledgers")
 }
 
@@ -478,26 +645,32 @@ model JournalEntry {
   source      JournalSource
   sourceId    String?
   status      JournalStatus @default(DRAFT)
+  tenantId    String        // Phase 3U-P8: NOT NULL; every write path stamps an owner
   createdAt   DateTime      @default(now())
   updatedAt   DateTime      @updatedAt
+  tenant      Organization  @relation(fields: [tenantId], references: [id])
   invoices    Invoice[]
   lines       JournalLine[]
   payments    Payment[]
   receipts    Receipt[]
 
+  @@index([tenantId])
   @@map("journal_entries")
 }
 
 model JournalLine {
-  id          String       @id @default(cuid())
+  id          String        @id @default(cuid())
   journalId   String
   ledgerId    String
-  debit       Decimal?     @db.Decimal(12, 2)
-  credit      Decimal?     @db.Decimal(12, 2)
+  debit       Decimal?      @db.Decimal(12, 2)
+  credit      Decimal?      @db.Decimal(12, 2)
   description String?
-  journal     JournalEntry @relation(fields: [journalId], references: [id], onDelete: Cascade)
-  ledger      Ledger       @relation(fields: [ledgerId], references: [id])
+  tenantId    String   
+  journal     JournalEntry  @relation(fields: [journalId], references: [id], onDelete: Cascade)
+  ledger      Ledger        @relation(fields: [ledgerId], references: [id])
+  tenant      Organization? @relation(fields: [tenantId], references: [id])
 
+  @@index([tenantId])
   @@map("journal_lines")
 }
 
@@ -518,6 +691,7 @@ model Vendor {
   ownershipContractId  String?
   cityId               String?
   ledgerId             String
+  tenantId             String   
   createdAt            DateTime            @default(now())
   updatedAt            DateTime            @updatedAt
   agreementDocumentUrl String?
@@ -525,58 +699,78 @@ model Vendor {
   holdings             Holding[]           @relation("VendorHoldings")
   contracts            OwnershipContract[] @relation("VendorContracts")
   payments             Payment[]
+  tenant               Organization?       @relation(fields: [tenantId], references: [id])
   city                 City?               @relation(fields: [cityId], references: [id])
   ledger               Ledger              @relation("VendorLedger", fields: [ledgerId], references: [id])
 
+  @@index([tenantId])
+  // Phase 3M: composite-key prerequisite for tenant-scoped
+  // foreign keys. Additive only: \id\ is already the primary key,
+  // so (tenantId, id) can never duplicate existing data.
+  @@unique([tenantId, id])
   @@map("vendors")
 }
 
 model Payment {
-  id               String        @id @default(cuid())
-  paymentNumber    String        @unique
-  paymentDate      DateTime
-  amount           Decimal       @db.Decimal(12, 2)
-  paymentMode      PaymentMode
-  referenceNo      String?
-  notes            String?
-  paymentType        String        @default("VENDOR")
-  vendorId           String?
-  liabilityLedgerId  String?
-  cashBankLedgerId   String
-  journalEntryId     String?
-  createdAt          DateTime      @default(now())
-  updatedAt          DateTime      @updatedAt
-  cashBankLedger     Ledger        @relation("PaymentCashBankLedger", fields: [cashBankLedgerId], references: [id])
-  journalEntry       JournalEntry? @relation(fields: [journalEntryId], references: [id])
-  vendor             Vendor?       @relation(fields: [vendorId], references: [id])
-  liabilityLedger    Ledger?       @relation("OtherLiabilityLedger", fields: [liabilityLedgerId], references: [id])
+  id                String        @id @default(cuid())
+  paymentNumber     String        @unique
+  paymentDate       DateTime
+  amount            Decimal       @db.Decimal(12, 2)
+  paymentMode       PaymentMode
+  referenceNo       String?
+  notes             String?
+  paymentType       String        @default("VENDOR")
+  vendorId          String?
+  liabilityLedgerId String?
+  cashBankLedgerId  String
+  journalEntryId    String?
+  tenantId          String   
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  cashBankLedger    Ledger        @relation("PaymentCashBankLedger", fields: [cashBankLedgerId], references: [id])
+  journalEntry      JournalEntry? @relation(fields: [journalEntryId], references: [id])
+  tenant            Organization? @relation(fields: [tenantId], references: [id])
+  vendor            Vendor?       @relation(fields: [vendorId], references: [id])
+  liabilityLedger   Ledger?       @relation("OtherLiabilityLedger", fields: [liabilityLedgerId], references: [id])
 
+  @@index([tenantId])
+  // Phase 3M: composite-key prerequisite for tenant-scoped
+  // foreign keys. Additive only: \id\ is already the primary key,
+  // so (tenantId, id) can never duplicate existing data.
+  @@unique([tenantId, id])
   @@map("payments")
 }
 
 model LocationSuggestion {
-  id           String           @id @default(cuid())
-  address      String
-  cityId       String
-  latitude     Decimal?          @db.Decimal(10, 7)
-  longitude    Decimal?          @db.Decimal(10, 7)
-  landmark     String?
-  description  String?
-  photos       SuggestionPhoto[]
-  proposedRent Decimal?          @db.Decimal(12, 2)
-  ownerName    String?
-  ownerPhone   String?
-  status       SuggestionStatus @default(PENDING)
-  createdAt    DateTime         @default(now())
-  updatedAt    DateTime         @updatedAt
-  convertedAt  DateTime?
-  holdingId    String?          @unique
-  suggestedById String?
+  id              String            @id @default(cuid())
+  address         String
+  cityId          String
+  latitude        Decimal?          @db.Decimal(10, 7)
+  longitude       Decimal?          @db.Decimal(10, 7)
+  landmark        String?
+  description     String?
+  photos          SuggestionPhoto[]
+  proposedRent    Decimal?          @db.Decimal(12, 2)
+  ownerName       String?
+  ownerPhone      String?
+  status          SuggestionStatus  @default(PENDING)
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+  convertedAt     DateTime?
+  holdingId       String?           @unique
+  tenantId        String   
+  suggestedById   String?
   suggestedByName String?
-  city         City             @relation(fields: [cityId], references: [id])
-  holding      Holding?         @relation(fields: [holdingId], references: [id])
-  suggestedBy  User?            @relation("SuggestedLocations", fields: [suggestedById], references: [id])
+  tenant          Organization    @relation(fields: [tenantId], references: [id])
+  city            City              @relation(fields: [cityId], references: [id])
+  holding         Holding?          @relation(fields: [holdingId], references: [id])
+  suggestedBy     User?             @relation("SuggestedLocations", fields: [suggestedById], references: [id])
 
+  @@index([tenantId])
+  // Phase 3M: composite-key prerequisite for tenant-scoped
+  // foreign keys. Additive only: \id\ is already the primary key,
+  // so (tenantId, id) can never duplicate existing data.
+  @@unique([tenantId, id])
   @@map("location_suggestions")
 }
 
@@ -591,19 +785,26 @@ model SuggestionPhoto {
   locationText       String?
   createdAt          DateTime           @default(now())
   suggestionId       String
+  tenantId        String   // Phase 3J Step 4: proven-ready group, converted to NOT NULL
   suggestion         LocationSuggestion @relation(fields: [suggestionId], references: [id], onDelete: Cascade)
+  tenant             Organization?      @relation(fields: [tenantId], references: [id])
 
+  @@index([tenantId])
+  // Phase 3M: composite-key prerequisite for tenant-scoped
+  // foreign keys. Additive only: \id\ is already the primary key,
+  // so (tenantId, id) can never duplicate existing data.
+  @@unique([tenantId, id])
   @@map("suggestion_photos")
 }
 
 model CompanySettings {
-  id            String   @id @default(cuid())
-  companyName   String   @default("Supreme Media Advertising")
-  tagline       String?  @default("Creative • Innovative • Positive")
+  id            String        @id @default(cuid())
+  companyName   String        @default("Supreme Media Advertising")
+  tagline       String?       @default("Creative â€¢ Innovative â€¢ Positive")
   gstNo         String?
   panNo         String?
   address       String?
-  state         String?   @default("Tripura")
+  state         String?       @default("Tripura")
   bankName      String?
   accountName   String?
   accountNumber String?
@@ -612,17 +813,20 @@ model CompanySettings {
   branchCode    String?
   bankAddress   String?
   terms         String[]
-  signatoryName String?  @default("Company Signator Name")
+  signatoryName String?       @default("Company Signator Name")
   signatureUrl  String?
   logoUrl       String?
   footerAddress String?
   website       String?
-  phone         String?
+phone         String?
   cityId        String?
+  tenantId      String            @unique
   city          City?    @relation(fields: [cityId], references: [id])
+  tenant        Organization @relation(fields: [tenantId], references: [id])
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
+  @@index([tenantId])
   @@map("company_settings")
 }
 

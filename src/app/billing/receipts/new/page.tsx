@@ -1,21 +1,26 @@
+import type { ComponentProps } from "react";
 import { apiFetch } from "@/lib/api";
 import { Receipt } from "lucide-react";
 import { PageHeader } from "@/components/shared/page-header";
 import { ReceiptForm } from "@/components/finance/receipt-form";
-import { prisma } from "@/lib/db";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
+import { tenantDb } from "@/lib/tenancy/repository";
 
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export default async function NewReceiptPage() {
+    const ctx = await requireTenantAdminPage();
+    const scoped = tenantDb(ctx);
+
     const [clients, invoices] = await Promise.all([
-        apiFetch<any[]>("/api/clients"),
-        apiFetch<any[]>("/api/invoices"),
+        apiFetch<ComponentProps<typeof ReceiptForm>["clients"]>("/api/clients"),
+        apiFetch<ComponentProps<typeof ReceiptForm>["invoices"]>("/api/invoices"),
     ]);
 
     // Fetch cash/bank ledgers directly for the form
-    const cashBankLedgers = await prisma.ledger.findMany({
+    const cashBankLedgers = await scoped.ledger.findMany({
         where: {
             OR: [{ isCash: true }, { isBank: true }],
             isGroup: false,

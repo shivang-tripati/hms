@@ -4,18 +4,13 @@ import { HoldingsList } from "@/components/holdings/holdings-list";
 import { Button } from "@/components/ui/button";
 import { Plus, MapPin } from "lucide-react";
 import Link from "next/link";
-import { auth } from "@/auth";
-import { redirect } from "next/navigation";
-import { UserRole } from "@prisma/client";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
 export default async function HoldingsPage() {
-    const session = await auth();
-    if (session?.user?.role !== UserRole.ADMIN) {
-        redirect("/login");
-    }
+    await requireTenantAdminPage();
 
     const [holdings, vendors] = await Promise.all([
         apiFetch<any[]>("/api/holdings", { revalidate: 60 }),

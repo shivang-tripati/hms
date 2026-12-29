@@ -1,33 +1,28 @@
 export const dynamic = 'force-dynamic';
 import { apiFetch } from "@/lib/api";
-import { StaffList } from "@/components/admin/staff-list";
+import { StaffList, type TenantUser } from "@/components/admin/staff-list";
 import { AddStaffModal } from "@/components/admin/add-staff-modal";
 import { PageHeader } from "@/components/shared/page-header";
 import { Users } from "lucide-react";
-import { auth } from "@/auth";
-import { redirect } from "next/navigation";
-import { UserRole } from "@prisma/client";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
 
 export default async function StaffManagementPage() {
-    const session = await auth();
-    if (session?.user?.role !== UserRole.ADMIN) {
-        redirect("/login");
-    }
+    const ctx = await requireTenantAdminPage();
 
-    const staff = await apiFetch<any[]>("/api/users");
+    const staff = await apiFetch<TenantUser[]>("/api/users");
 
     return (
         <div className="space-y-6">
             <div className="flex items-center justify-between">
                 <PageHeader
                     title="User Management"
-                    description="Manage user accounts and view their credentials."
+                    description="Manage users in this organization."
                     icon={Users}
                 />
                 <AddStaffModal />
             </div>
 
-            <StaffList staff={staff as any} currentUserId={session?.user?.id} />
+            <StaffList staff={staff} currentUserId={ctx.userId} />
         </div>
     );
 }

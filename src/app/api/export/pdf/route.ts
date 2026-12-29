@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { generatePdfBuffer } from '@/lib/export-server';
-import { auth } from '@/auth';
+import { errorResponse, requireActiveTenant } from '@/lib/tenancy/route';
 
 export async function POST(req: NextRequest) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        await requireActiveTenant();
 
         const body = await req.json();
         const { title, columns, filters } = body;
@@ -27,6 +26,8 @@ export async function POST(req: NextRequest) {
             },
         });
     } catch (error: any) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error('[EXPORT_PDF_ERROR]', error);
         return NextResponse.json({ error: error.message || "Export failed" }, { status: 500 });
     }

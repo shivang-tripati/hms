@@ -1,38 +1,57 @@
 import { NextRequest, NextResponse } from "next/server";
 import { writeFile, mkdir } from "fs/promises";
-import path from "path";
-import { randomUUID } from "crypto";
+import path from "node:path";
+import { withErrorHandling } from "@/lib/api-wrapper";
+import { requireActiveTenant, errorResponse } from "@/lib/tenancy/route";
+import {
+    UPLOAD_ROOT,
+    assertUploadSize,
+    buildUploadTarget,
+    UploadValidationError,
+} from "@/lib/uploads";
 
-export async function POST(req: NextRequest) {
-    try {
-        const formData = await req.formData();
-        const file = formData.get("file") as File | null;
+/**
+ * Phase 3F Slice 3 — upload authorization.
+ *
+ * PREVIOUSLY: an unauthenticated POST that wrote an attacker-named file into
+ * `public/uploads/`, which Next serves statically. Any visitor could write
+ * files, and could choose the extension — including `.html`, which the static
+ * server would then return as active content.
+ *
+ * NOW: requires an authenticated, active-tenant session. The storage key is
+ * namespaced by the SERVER-derived tenant id, and the extension is matched
+ * against an allow-list. The client cannot choose either.
+ */
+export const POST = withErrorHandling(async (req: NextRequest) => {
+    const ctx = await requireActiveTenant();
 
-        if (!file) {
-            return NextResponse.json({ error: "No file uploaded" }, { status: 400 });
-        }
+    const formData = await req.formData();
+    const file = formData.get("file");
 
-        const bytes = await file.arrayBuffer();
-        const buffer = Buffer.from(bytes);
-
-        const uploadDir = path.join(process.cwd(), "public", "uploads");
-        await mkdir(uploadDir, { recursive: true });
-
-        // if (!fs.existsSync(uploadDir)) {
-        //     await mkdir(uploadDir, { recursive: true });
-        // }
-
-        const ext = file.name.split(".").pop() || "bin";
-        const filename = `${randomUUID()}.${ext}`;
-        const filePath = path.join(uploadDir, filename);
-
-        await writeFile(filePath, buffer);
-
-        const fileUrl = `${process.env.NEXT_PUBLIC_APP_URL}/uploads/${filename}`;
-
-        return NextResponse.json({ url: fileUrl });
-    } catch (error) {
-        console.error("Error uploading file:", error);
-        return NextResponse.json({ error: "File upload failed" }, { status: 500 });
+    if (!(file instanceof File)) {
+        return NextResponse.json({ error: "No file uploaded" }, { status: 400 });
     }
-}
+
+    assertUploadSize(file.size);
+
+    // Throws UploadValidationError for an unsupported extension.
+    const target = buildUploadTarget(ctx.organizationId, file.name);
+
+    const buffer = Buffer.from(await file.arrayBuffer());
+    assertUploadSize(buffer.byteLength);
+
+    await mkdir(path.dirname(target.filePath), { recursive: true });
+    await writeFile(target.filePath, buffer);
+
+    return NextResponse.json(
+        {
+            url: `/api/uploads/${target.key}`,
+            key: target.key,
+            contentType: target.contentType,
+            size: buffer.byteLength,
+        },
+        { status: 201 },
+    );
+}, { allowedTenantRoles: ["OWNER", "ADMIN", "STAFF"] });
+
+export { errorResponse, UPLOAD_ROOT, UploadValidationError };

@@ -1,23 +1,24 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { tenantDb, tenantTransaction } from "@/lib/tenancy/repository";
 
 export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
 
-        if (session.user.role !== "ADMIN") {
-            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-        }
-
-        const receipt = await prisma.receipt.findUnique({ where: { id } });
+        const receipt = await scoped.receipt.findUnique({ where: { id } });
         if (!receipt) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-        await prisma.$transaction(async (tx) => {
-            const invoice = await tx.invoice.findUnique({ where: { id: receipt.invoiceId } });
+        await tenantTransaction(ctx, async (tx) => {
+        // Phase 3L: tx is the tenant-scoped transaction client; the raw
+        // Prisma client is no longer reachable from here.
+            const invoice = await tx.invoice.findFirst({ where: { id: receipt.invoiceId } });
             if (invoice) {
                 let newPaidAmount = Number(invoice.paidAmount) - Number(receipt.amount);
                 const totalAmount = Number(invoice.totalAmount);
@@ -47,6 +48,8 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
 
         return new NextResponse(null, { status: 204 });
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[DELETE /api/receipts/[id]]", error);
         return NextResponse.json({ error: "Failed to delete receipt" }, { status: 500 });
     }

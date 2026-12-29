@@ -4,6 +4,7 @@ import { PageHeader } from "@/components/shared/page-header";
 import { apiFetch } from "@/lib/api";
 import { notFound } from "next/navigation";
 import { Pencil } from "lucide-react";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
 
 interface EditHoldingPageProps {
     params: {
@@ -12,6 +13,7 @@ interface EditHoldingPageProps {
 }
 
 export default async function EditHoldingPage({ params }: EditHoldingPageProps) {
+    await requireTenantAdminPage();
     const { id } = await params;
 
     let holding: any;

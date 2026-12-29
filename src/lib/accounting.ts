@@ -1,14 +1,57 @@
 import { prisma } from "@/lib/db";
 import logger from "@/lib/logger";
 import { SystemAccountManager } from "@/lib/system-accounts";
+import { TenantScopeError } from "@/lib/tenancy/scoped-delegate";
+import { assertTenantContext, type TenantContext } from "@/lib/tenancy/context";
+import type { TenantScopedDb } from "@/lib/tenancy/repository";
+
+/**
+ * PHASE 3E — the journal path is now tenant-scoped end to end.
+ *
+ * Previously every helper took `tx: any = prisma`, so callers could (and did)
+ * hand them a raw transaction client. That wrote `journal_entries.tenantId` and
+ * every `journal_lines.tenantId` as NULL, and performed every ledger lookup
+ * without a tenant predicate.
+ *
+ * These helpers now REQUIRE:
+ *   - a scoped client (`tenantDb(ctx)` or `tenantTx(rawTx, ctx)`), and
+ *   - the verified context.
+ *
+ * `TenantScopedDb` carries `organizationId`/`kind`, which a raw Prisma
+ * transaction client does not have, so passing `rawTx` is a type error rather
+ * than a review-time hope. `assertTenantContext` enforces it at runtime too.
+ *
+ * Nested `lines.create` rows are stamped EXPLICITLY: the scoped delegate only
+ * forces `tenantId` onto the root `data`, never onto nested writes. That gap
+ * is why journal lines were landing NULL.
+ */
+type JournalClient = TenantScopedDb;
 
 // ─── Journal Number Generator ────────────────────────────────────────────────
 
-export async function generateJournalNumber(tx: any = prisma): Promise<string> {
+/**
+ * DELIBERATELY GLOBAL, AND DELIBERATELY NOT A TENANT-SCOPED CLIENT.
+ *
+ * `JournalEntry.entryNumber` is globally `@unique` (schema.prisma), so the
+ * sequence MUST span tenants: if this lookup were tenant-scoped, tenant B
+ * would compute `JE-2026-00001` and collide with tenant A's row.
+ *
+ * This is the ONE intentional global read in the journal path. It touches no
+ * business data — it reads one ordering column to compute a counter — so it is
+ * not a tenancy leak. It takes no client parameter precisely so that nobody can
+ * accidentally pass a scoped one and silently change the semantics.
+ *
+ * Concurrency: read-then-write, so two simultaneous postings can pick the same
+ * number. `createJournalEntry` catches the resulting P2002 and retries.
+ *
+ * Per-tenant numbering requires changing the uniqueness scope first — tracked
+ * in Phase 3E Slice 7, deliberately NOT decided here.
+ */
+export async function generateJournalNumber(): Promise<string> {
     const currentYear = new Date().getFullYear();
     const prefix = `JE-${currentYear}-`;
 
-    const last = await tx.journalEntry.findFirst({
+    const last = await prisma.journalEntry.findFirst({
         where: { entryNumber: { startsWith: prefix } },
         orderBy: { entryNumber: "desc" },
     });
@@ -22,6 +65,57 @@ export async function generateJournalNumber(tx: any = prisma): Promise<string> {
     const number = `${prefix}${seq.toString().padStart(5, "0")}`;
     logger.debug("Generated Journal Number", { number });
     return number;
+}
+
+/** True for the Prisma unique-constraint error, used only for number retries. */
+function isUniqueViolation(error: unknown): boolean {
+    return (
+        typeof error === "object" &&
+        error !== null &&
+        (error as { code?: unknown }).code === "P2002"
+    );
+}
+
+/**
+ * Create a journal entry, retrying on a business-number collision.
+ *
+ * The number generator is a read-then-write, so concurrent postings inside
+ * separate transactions can race. The globally unique index is the real
+ * guarantee; this turns the resulting P2002 into a bounded retry instead of a
+ * user-visible 500. It does NOT retry any other unique violation, and it never
+ * retries inside a caller-supplied transaction that has already failed.
+ */
+async function createJournalEntry(
+    tx: JournalClient,
+    ctx: TenantContext,
+    build: (entryNumber: string) => Record<string, unknown>,
+    attempts = 5,
+) {
+    for (let i = 0; i < attempts; i++) {
+        const entryNumber = await generateJournalNumber();
+        try {
+            return await tx.journalEntry.create({
+                data: build(entryNumber) as never,
+                include: { lines: true },
+            });
+        } catch (error) {
+            if (!isUniqueViolation(error) || i === attempts - 1) throw error;
+            logger.warn("Journal number collision, retrying", { attempt: i + 1 });
+        }
+    }
+    throw new Error("unreachable");
+}
+
+/** Build the nested `lines.create` payload with tenant ownership stamped. */
+function journalLines(org: string, lines: JournalLineInput[]) {
+    return lines.map((l) => ({
+        ledgerId: l.ledgerId,
+        debit: l.debit,
+        credit: l.credit,
+        description: l.description,
+        // Phase 3E: nested writes are NOT auto-stamped by the scoped delegate.
+        tenantId: org,
+    }));
 }
 
 // ─── Payment Number Generator ────────────────────────────────────────────────
@@ -97,13 +191,17 @@ export async function getOrCreateClientLedger(client: {
     id: string;
     name: string;
     ledgerId?: string | null;
-}, tx: any = prisma) {
+    tenantId: string;
+}, tx: JournalClient) {
     if (client.ledgerId) {
+        // Scoped: findUnique is rewritten to findFirst + tenantId, so a
+        // client.ledgerId pointing at another tenant's ledger is NOT found
+        // and we fall through to creating a fresh one.
         const existing = await tx.ledger.findUnique({ where: { id: client.ledgerId } });
         if (existing) return existing;
     }
 
-    // Find parent "Accounts Receivable" group ledger
+    // Parent "Accounts Receivable" group ledger — tenant-scoped.
     const parentLedger = await tx.ledger.findFirst({
         where: { isReceivable: true, isGroup: true },
     });
@@ -119,6 +217,9 @@ export async function getOrCreateClientLedger(client: {
                 type: "ASSET",
                 isReceivable: true,
                 parentId: parentLedger?.id || null,
+                // Phase 3U-P7: ledgers.tenantId is NOT NULL. Take the owner from
+                // the client row itself; never invent one.
+                tenantId: client.tenantId,
             },
         });
 
@@ -147,7 +248,8 @@ export async function getOrCreateVendorLedger(vendor: {
     id: string;
     name: string;
     ledgerId?: string | null;
-}, tx: any = prisma) {
+    tenantId: string;
+}, tx: JournalClient) {
     if (vendor.ledgerId) {
         const existing = await tx.ledger.findUnique({ where: { id: vendor.ledgerId } });
         if (existing) return existing;
@@ -169,6 +271,9 @@ export async function getOrCreateVendorLedger(vendor: {
                 type: "LIABILITY",
                 isPayable: true,
                 parentId: parentLedger?.id || null,
+                // Phase 3U-P7: ledgers.tenantId is NOT NULL. Take the owner from
+                // the vendor row itself; never invent one.
+                tenantId: vendor.tenantId,
             },
         });
 
@@ -210,11 +315,17 @@ export async function getLedgerByFlag(
 
 // ─── Create Invoice Journal ─────────────────────────────────────────────────
 
-export async function createInvoiceJournal(invoiceId: string, tx: any = prisma) {
+export async function createInvoiceJournal(
+    invoiceId: string,
+    tx: JournalClient,
+    ctx: TenantContext,
+) {
+    assertTenantContext(ctx);
     logger.info("Starting createInvoiceJournal", { invoiceId });
     try {
-        const client = tx || prisma;
-        const invoice = await client.invoice.findUnique({
+        // Scoped: a foreign invoice id is not found, so we cannot journal
+        // another tenant's invoice.
+        const invoice = await tx.invoice.findFirst({
             where: { id: invoiceId },
             include: {
                 client: true,
@@ -224,13 +335,14 @@ export async function createInvoiceJournal(invoiceId: string, tx: any = prisma) 
 
         if (!invoice) {
             logger.warn("Invoice not found for journal creation", { invoiceId });
-            throw new Error("Invoice not found");
+            throw new TenantScopeError("Invoice not found in the active tenant");
         }
 
-        // Get all required system accounts
+        // Get all required system accounts — scoped client AND explicit tenant.
         const accounts = await SystemAccountManager.getAccounts(
             ["SALES", "CGST", "SGST", "IGST"],
-            tx
+            tx as never,
+            ctx.organizationId,
         );
 
         const clientLedger = await getOrCreateClientLedger(invoice.client, tx);
@@ -298,37 +410,25 @@ export async function createInvoiceJournal(invoiceId: string, tx: any = prisma) 
             throw new Error(`Journal validation failed: ${validation.error}`);
         }
 
-        const entryNumber = await generateJournalNumber(tx);
-
-        const journal = await client.journalEntry.create({
-            data: {
-                entryNumber,
-                entryDate: invoice.invoiceDate,
-                description: `Auto-generated for Invoice ${invoice.invoiceNumber}`,
-                source: "INVOICE",
-                sourceId: invoice.id,
-                status: "POSTED",
-                lines: {
-                    create: lines.map((l) => ({
-                        ledgerId: l.ledgerId,
-                        debit: l.debit,
-                        credit: l.credit,
-                        description: l.description,
-                    })),
-                },
-            },
-            include: { lines: true },
-        });
+        const journal = await createJournalEntry(tx, ctx, (entryNumber) => ({
+            entryNumber,
+            entryDate: invoice.invoiceDate,
+            description: `Auto-generated for Invoice ${invoice.invoiceNumber}`,
+            source: "INVOICE",
+            sourceId: invoice.id,
+            status: "POSTED",
+            lines: { create: journalLines(ctx.organizationId, lines) },
+        }));
 
         logger.info("State Change: Invoice Journal Created", {
             invoiceId: invoice.id,
             invoiceNumber: invoice.invoiceNumber,
             journalId: journal.id,
-            entryNumber,
+            entryNumber: journal.entryNumber,
             total: invoice.totalAmount
         });
 
-        await client.invoice.update({
+        await tx.invoice.update({
             where: { id: invoice.id },
             data: { journalEntryId: journal.id },
         });
@@ -342,10 +442,15 @@ export async function createInvoiceJournal(invoiceId: string, tx: any = prisma) 
 
 // ─── Create Receipt Journal ─────────────────────────────────────────────────
 
-export async function createReceiptJournal(receiptId: string, tx: any = prisma) {
+export async function createReceiptJournal(
+    receiptId: string,
+    tx: JournalClient,
+    ctx: TenantContext,
+) {
+    assertTenantContext(ctx);
     logger.info("Starting createReceiptJournal", { receiptId });
     try {
-        const receipt = await tx.receipt.findUnique({
+        const receipt = await tx.receipt.findFirst({
             where: { id: receiptId },
             include: {
                 client: true,
@@ -355,7 +460,7 @@ export async function createReceiptJournal(receiptId: string, tx: any = prisma) 
 
         if (!receipt) {
             logger.warn("Receipt not found for journal creation", { receiptId });
-            throw new Error("Receipt not found");
+            throw new TenantScopeError("Receipt not found in the active tenant");
         }
 
         const clientLedger = await getOrCreateClientLedger(receipt.client, tx);
@@ -384,33 +489,21 @@ export async function createReceiptJournal(receiptId: string, tx: any = prisma) 
             throw new Error(`Journal validation failed: ${validation.error}`);
         }
 
-        const entryNumber = await generateJournalNumber(tx);
-
-        const journal = await tx.journalEntry.create({
-            data: {
-                entryNumber,
-                entryDate: receipt.receiptDate,
-                description: `Auto-generated for Receipt ${receipt.receiptNumber}`,
-                source: "RECEIPT",
-                sourceId: receipt.id,
-                status: "POSTED",
-                lines: {
-                    create: lines.map((l: any) => ({
-                        ledgerId: l.ledgerId,
-                        debit: l.debit,
-                        credit: l.credit,
-                        description: l.description,
-                    })),
-                },
-            },
-            include: { lines: true },
-        });
+        const journal = await createJournalEntry(tx, ctx, (entryNumber) => ({
+            entryNumber,
+            entryDate: receipt.receiptDate,
+            description: `Auto-generated for Receipt ${receipt.receiptNumber}`,
+            source: "RECEIPT",
+            sourceId: receipt.id,
+            status: "POSTED",
+            lines: { create: journalLines(ctx.organizationId, lines) },
+        }));
 
         logger.info("State Change: Receipt Journal Created", {
             receiptId: receipt.id,
             receiptNumber: receipt.receiptNumber,
             journalId: journal.id,
-            entryNumber,
+            entryNumber: journal.entryNumber,
             amount: receipt.amount
         });
 
@@ -428,10 +521,15 @@ export async function createReceiptJournal(receiptId: string, tx: any = prisma) 
 
 // ─── Create Payment Journal ─────────────────────────────────────────────────
 
-export async function createPaymentJournal(paymentId: string, tx: any = prisma) {
+export async function createPaymentJournal(
+    paymentId: string,
+    tx: JournalClient,
+    ctx: TenantContext,
+) {
+    assertTenantContext(ctx);
     logger.info("Starting createPaymentJournal", { paymentId });
     try {
-        const payment = await tx.payment.findUnique({
+        const payment = await tx.payment.findFirst({
             where: { id: paymentId },
             include: {
                 vendor: true,
@@ -442,7 +540,7 @@ export async function createPaymentJournal(paymentId: string, tx: any = prisma) 
 
         if (!payment) {
             logger.warn("Payment not found for journal creation", { paymentId });
-            throw new Error("Payment not found");
+            throw new TenantScopeError("Payment not found in the active tenant");
         }
         // Determine the debit ledger (either Vendor's AP or specific Liability ledger)
         let debitLedgerId: string;
@@ -452,6 +550,16 @@ export async function createPaymentJournal(paymentId: string, tx: any = prisma) 
             debitLedgerId = payment.liabilityLedgerId;
             descriptionPrefix = `Payment ${payment.paymentNumber} to ${payment.liabilityLedger?.name || 'Liability Account'}`;
         } else {
+            // Phase 3E: previously `payment.vendor.name` was dereferenced
+            // unguarded. A payment with a null vendor would have thrown a
+            // TypeError that surfaced as an opaque 500. Fail clearly instead.
+            if (!payment.vendor) {
+                logger.error("Payment has no vendor", { paymentId, paymentType: payment.paymentType });
+                throw new Error(
+                    `Payment ${payment.paymentNumber} has no vendor. ` +
+                        `Either attach a vendor or use paymentType OTHER_LIABILITY with a liability ledger.`,
+                );
+            }
             const vendorLedger = await getOrCreateVendorLedger(payment.vendor, tx);
             debitLedgerId = vendorLedger.id;
             descriptionPrefix = `Payment ${payment.paymentNumber} to ${payment.vendor.name}`;
@@ -481,33 +589,21 @@ export async function createPaymentJournal(paymentId: string, tx: any = prisma) 
             throw new Error(`Journal validation failed: ${validation.error}`);
         }
 
-        const entryNumber = await generateJournalNumber(tx);
-
-        const journal = await tx.journalEntry.create({
-            data: {
-                entryNumber,
-                entryDate: payment.paymentDate,
-                description: `Auto-generated for Payment ${payment.paymentNumber} to ${payment.vendor?.name || 'Vendor'}`,
-                source: "PAYMENT",
-                sourceId: payment.id,
-                status: "POSTED",
-                lines: {
-                    create: lines.map((l: any) => ({
-                        ledgerId: l.ledgerId,
-                        debit: l.debit,
-                        credit: l.credit,
-                        description: l.description,
-                    })),
-                },
-            },
-            include: { lines: true },
-        });
+        const journal = await createJournalEntry(tx, ctx, (entryNumber) => ({
+            entryNumber,
+            entryDate: payment.paymentDate,
+            description: `Auto-generated for Payment ${payment.paymentNumber} to ${payment.vendor?.name || 'Vendor'}`,
+            source: "PAYMENT",
+            sourceId: payment.id,
+            status: "POSTED",
+            lines: { create: journalLines(ctx.organizationId, lines) },
+        }));
 
         logger.info("State Change: Payment Journal Created", {
             paymentId: payment.id,
             paymentNumber: payment.paymentNumber,
             journalId: journal.id,
-            entryNumber,
+            entryNumber: journal.entryNumber,
             amount: payment.amount
         });
 

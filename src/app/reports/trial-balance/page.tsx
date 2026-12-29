@@ -1,9 +1,7 @@
 import { apiFetch } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { TrialBalanceExport } from "./trial-balance-client";
-import { auth } from "@/auth";
-import { redirect } from "next/navigation";
-import { UserRole } from "@prisma/client";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
 import { format } from "date-fns";
 
 export const dynamic = 'force-dynamic'
@@ -27,10 +25,7 @@ export default async function TrialBalancePage({
     const filters = await searchParams;
     const { fromDate, toDate } = filters;
 
-    const session = await auth();
-    if (session?.user?.role !== UserRole.ADMIN) {
-        redirect("/login");
-    }
+    await requireTenantAdminPage();
 
     const params = new URLSearchParams();
     if (fromDate) {

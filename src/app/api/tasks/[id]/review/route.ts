@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { tenantDb, tenantTransaction } from "@/lib/tenancy/repository";
 
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const session = await auth();
-        if (session?.user?.role !== "ADMIN") {
-            return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
         }
+        const scoped = tenantDb(ctx);
 
         const { id: taskId } = await params;
         const body = await request.json();
@@ -17,7 +18,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
             return NextResponse.json({ error: "Invalid action" }, { status: 400 });
         }
 
-        const task = await prisma.task.findUnique({
+        const task = await scoped.task.findUnique({
             where: { id: taskId },
             include: {
                 advertisement: {
@@ -44,7 +45,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
             return NextResponse.json({ error: "Task is not under review" }, { status: 400 });
         }
 
-        const result = await prisma.$transaction(async (tx) => {
+        const result = await tenantTransaction(ctx, async (tx) => {
+        // Phase 3L: tx is the tenant-scoped transaction client; the raw
+        // Prisma client is no longer reachable from here.
             let updatedTask;
             let updatedBooking = null;
             const latestExecution = task.executions[0];
@@ -67,7 +70,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
                     });
                 }
 
-                // INSTALLATION task completed → make holding AVAILABLE
+                // INSTALLATION task completed â†’ make holding AVAILABLE
                 if (task.taskType === "INSTALLATION") {
                     if (!task.holdingId) {
                         throw new Error("Installation task must have a linked holdingId.");
@@ -132,7 +135,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
                     if (inspectionPhotos.length > 0) {
                         await (tx as any).inspectionPhoto.createMany({
-                            data: inspectionPhotos
+                            // Phase 3I: createMany rows are NOT auto-stamped by
+                            // the scoped delegate — stamp explicitly.
+                            data: inspectionPhotos.map((p) => ({
+                                ...p,
+                                tenantId: ctx.organizationId,
+                            })),
                         });
                     }
                 }
@@ -183,7 +191,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
                                 uploadedByUserName: latestExecution.performedBy?.name || "System",
                                 latitude: latestExecution.latitude,
                                 longitude: latestExecution.longitude,
-                                createdAt: latestExecution.createdAt
+                                createdAt: latestExecution.createdAt,
+                                // Phase 3I: createMany rows are not auto-stamped.
+                                tenantId: ctx.organizationId,
                             }))
                         });
                     }
@@ -224,6 +234,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
         return NextResponse.json(result);
     } catch (error: any) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[POST /api/tasks/[id]/review]", error);
         return NextResponse.json({ error: "Failed to review task" }, { status: 500 });
     }

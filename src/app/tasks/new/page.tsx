@@ -2,14 +2,13 @@ import { TaskForm } from "@/components/tasks/task-form";
 import { PageHeader } from "@/components/shared/page-header";
 import { apiFetch } from "@/lib/api";
 import { ClipboardList } from "lucide-react";
-import { auth } from "@/auth";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export default async function NewTaskPage() {
-    const session = await auth();
-    const role = session?.user?.role;
+    await requireTenantAdminPage();
 
     const [holdings, bookings, advertisements, staff, suggestions] = await Promise.all([
         apiFetch<any[]>("/api/holdings"),
@@ -40,7 +39,7 @@ export default async function NewTaskPage() {
                     advertisements={advertisements}
                     staff={staffMembers}
                     suggestions={suggestions}
-                    role={role}
+                    role="ADMIN"
                 />
             </div>
         </div>

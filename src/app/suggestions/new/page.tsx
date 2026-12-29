@@ -2,11 +2,13 @@ import { SuggestionForm } from "@/components/suggestions/suggestion-form";
 import { PageHeader } from "@/components/shared/page-header";
 import { apiFetch } from "@/lib/api";
 import { Lightbulb } from "lucide-react";
+import { requireTenantPage } from "@/lib/tenancy/page";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export default async function NewSuggestionPage() {
+    await requireTenantPage();
     const cities = await apiFetch<any[]>("/api/master-data/cities");
 
     return (

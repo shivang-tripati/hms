@@ -1,9 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb } from "@/lib/tenancy/repository";
 
 export async function GET(request: NextRequest) {
     try {
-        const { searchParams } = new URL(request.url);
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
+                const { searchParams } = new URL(request.url);
         const ledgerId = searchParams.get("ledgerId");
         const from = searchParams.get("from");
         const to = searchParams.get("to");
@@ -23,7 +30,7 @@ export async function GET(request: NextRequest) {
             if (to) where.journal.entryDate.lte = new Date(to);
         }
 
-        const lines = await (prisma as any).journalLine.findMany({
+        const lines = await scoped.journalLine.findMany({
             where,
             orderBy: { journal: { entryDate: "asc" } },
             include: {
@@ -40,7 +47,7 @@ export async function GET(request: NextRequest) {
         });
 
         // Get the ledger info
-        const ledger = await (prisma as any).ledger.findUnique({
+        const ledger = await scoped.ledger.findUnique({
             where: { id: ledgerId },
         });
 
@@ -65,12 +72,16 @@ export async function GET(request: NextRequest) {
             };
         });
 
+    // Phase 3J Step 2: nested journal rows must belong to this tenant.
+    assertTenantOwnedTree(lines, ctx);
         return NextResponse.json({
             ledger,
             lines: enrichedLines,
             closingBalance: runningBalance,
         });
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/accounting/reports/general-ledger]", error);
         return NextResponse.json({ error: "Failed to generate general ledger report" }, { status: 500 });
     }

@@ -4,6 +4,7 @@ import { PageHeader } from "@/components/shared/page-header";
 import { apiFetch } from "@/lib/api";
 import { notFound } from "next/navigation";
 import { Pencil } from "lucide-react";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
 
 interface EditBookingPageProps {
     params: Promise<{
@@ -12,6 +13,7 @@ interface EditBookingPageProps {
 }
 
 export default async function EditBookingPage({ params }: EditBookingPageProps) {
+    await requireTenantAdminPage();
     const { id } = await params;
 
     let booking: any;

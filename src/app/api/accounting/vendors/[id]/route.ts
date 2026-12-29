@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb } from "@/lib/tenancy/repository";
 import { vendorSchema } from "@/lib/validations";
 
 export async function GET(
@@ -8,8 +9,13 @@ export async function GET(
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
-        const { id } = await params;
-        const vendor = await (prisma as any).vendor.findUnique({
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
+                const { id } = await params;
+        const vendor = await scoped.vendor.findUnique({
             where: { id },
             include: {
                 city: true,
@@ -24,8 +30,13 @@ export async function GET(
             },
         });
         if (!vendor) return NextResponse.json({ error: "Vendor not found" }, { status: 404 });
+        // Phase 3J Step 2: nested tenant-owned relations are not filtered
+        // by the root predicate; refuse to emit a mixed tree.
+        assertTenantOwnedTree(vendor, ctx);
         return NextResponse.json(vendor);
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/accounting/vendors/[id]]", error);
         return NextResponse.json({ error: "Failed to fetch vendor" }, { status: 500 });
     }
@@ -36,17 +47,18 @@ export async function PUT(
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
-        const session = await auth();
-        if (!session) {
-            return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
         }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
         const body = await request.json();
         const parsed = vendorSchema.parse(body);
 
         // Duplicate Check: PAN (excluding current)
-        const existingPan = await (prisma as any).vendor.findFirst({
+        const existingPan = await scoped.vendor.findFirst({
             where: { 
                 panNumber: parsed.panNumber,
                 NOT: { id }
@@ -58,7 +70,7 @@ export async function PUT(
 
         // Duplicate Check: GSTIN (if present, excluding current)
         if (parsed.gstNumber) {
-            const existingGst = await (prisma as any).vendor.findFirst({
+            const existingGst = await scoped.vendor.findFirst({
                 where: { 
                     gstNumber: parsed.gstNumber,
                     NOT: { id }
@@ -90,17 +102,19 @@ export async function PUT(
             ledger: parsed.ledgerId ? { connect: { id: parsed.ledgerId } } : undefined,
         };
 
-        const vendor = await prisma.vendor.update({
+        const vendor = await scoped.vendor.update({
             where: { id },
             data: prismaData,
         });
 
         return NextResponse.json(vendor);
     } catch (error: any) {
-        console.error("[PUT /api/accounting/vendors/[id]]", error);
         if (error?.name === "ZodError") {
             return NextResponse.json({ error: error.errors }, { status: 400 });
         }
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
+        console.error("[PUT /api/accounting/vendors/[id]]", error);
         return NextResponse.json({ error: "Failed to update vendor" }, { status: 500 });
     }
 }
@@ -110,16 +124,17 @@ export async function PATCH(
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
-        const session = await auth();
-        if (!session) {
-            return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
         }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
         const body = await request.json();
 
         // Allow partial updates, specifically for isActive
-        const vendor = await prisma.vendor.update({
+        const vendor = await scoped.vendor.update({
             where: { id },
             data: {
                 ...(body.isActive !== undefined && { isActive: body.isActive }),
@@ -128,6 +143,8 @@ export async function PATCH(
 
         return NextResponse.json(vendor);
     } catch (error: any) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[PATCH /api/accounting/vendors/[id]]", error);
         return NextResponse.json({ error: "Failed to update vendor status" }, { status: 500 });
     }
@@ -138,15 +155,16 @@ export async function DELETE(
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
-        const session = await auth();
-        if (!session) {
-            return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
         }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
 
         // Safety checks
-        const vendor = await prisma.vendor.findUnique({
+        const vendor = await scoped.vendor.findUnique({
             where: { id },
             include: {
                 _count: {
@@ -193,9 +211,11 @@ export async function DELETE(
             }, { status: 400 });
         }
 
-        await prisma.vendor.delete({ where: { id } });
+        await scoped.vendor.delete({ where: { id } });
         return new NextResponse(null, { status: 204 });
     } catch (error: any) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[DELETE /api/accounting/vendors/[id]]", error);
         return NextResponse.json({ error: error.message || "Failed to delete vendor" }, { status: 500 });
     }

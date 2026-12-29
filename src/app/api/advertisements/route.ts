@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
+import { requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb } from "@/lib/tenancy/repository";
 import { advertisementSchema } from "@/lib/validations";
 import { withErrorHandling } from "@/lib/api-wrapper";
-import { UserRole } from "@prisma/client";
 
 export const GET = withErrorHandling(async () => {
-    const advertisements = await prisma.advertisement.findMany({
+    const ctx = await requireActiveTenant();
+    const scoped = tenantDb(ctx);
+        
+    const advertisements = await scoped.advertisement.findMany({
         orderBy: { createdAt: "desc" },
         include: {
             booking: {
@@ -16,24 +20,34 @@ export const GET = withErrorHandling(async () => {
             },
         },
     });
+    // Phase 3J Step 2: nested tenant-owned relations are not filtered
+    // by the root predicate; refuse to emit a mixed tree.
+    assertTenantOwnedTree(advertisements, ctx);
     return NextResponse.json(advertisements);
 });
 
 export const POST = withErrorHandling(async (request: NextRequest) => {
+    const ctx = await requireActiveTenant();
+    const scoped = tenantDb(ctx);
+            
     const body = await request.json();
     const parsed = advertisementSchema.parse(body);
 
-    const booking = await prisma.booking.findUnique({ where: { id: parsed.bookingId } });
+    const booking = await scoped.booking.findUnique({ where: { id: parsed.bookingId } });
     if (!booking) {
         return NextResponse.json({ error: "Invalid booking ID" }, { status: 400 });
     }
 
-    const advertisement = await prisma.advertisement.create({ data: parsed });
+    const advertisement = await scoped.advertisement.create({
+        // Phase 3K: advertisements.tenantId is NOT NULL. The scoped delegate
+        // stamps and re-validates it; stating it here keeps the intent visible.
+        data: { ...parsed, tenantId: ctx.organizationId },
+    });
 
-    await prisma.booking.update({
+    await scoped.booking.update({
         where: { id: parsed.bookingId },
         data: { status: "ACTIVE" },
     });
 
     return NextResponse.json(advertisement, { status: 201 });
-}, { allowedRoles: [UserRole.ADMIN] });
+}, { allowedTenantRoles: ["OWNER", "ADMIN"] });

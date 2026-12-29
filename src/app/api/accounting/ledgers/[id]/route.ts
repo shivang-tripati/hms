@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { z } from "zod";
+import { isTenantAdmin, requireActiveTenant, RouteTenantError } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb, TenantScopeError, type TenantScopedDb } from "@/lib/tenancy/repository";
+import { assertValidLedgerParent } from "@/lib/tenancy/ledger-hierarchy";
 import { ledgerSchema } from "@/lib/validations";
 
 // ─── Helper: Update path and level for a ledger and all descendants ──────────
-async function updateLedgerPathAndLevel(ledgerId: string) {
-    const ledger = await (prisma as any).ledger.findUnique({
+async function updateLedgerPathAndLevel(scoped: TenantScopedDb, ledgerId: string) {
+    const ledger = await scoped.ledger.findUnique({
         where: { id: ledgerId },
         include: { parent: { select: { id: true, path: true, level: true } } },
     });
@@ -15,24 +18,24 @@ async function updateLedgerPathAndLevel(ledgerId: string) {
     const newPath = parentPath ? `${parentPath}/${ledger.id}` : ledger.id;
     const newLevel = ledger.parent ? (ledger.parent.level ?? 0) + 1 : 0;
 
-    await (prisma as any).ledger.update({
+    await scoped.ledger.update({
         where: { id: ledgerId },
         data: { path: newPath, level: newLevel },
     });
 
     // Recursively update children
-    const children = await (prisma as any).ledger.findMany({
+    const children = await scoped.ledger.findMany({
         where: { parentId: ledgerId },
         select: { id: true },
     });
     for (const child of children) {
-        await updateLedgerPathAndLevel(child.id);
+        await updateLedgerPathAndLevel(scoped, child.id);
     }
 }
 
 // ─── Helper: Check if ledger can be deleted ──────────────────────────────────
-async function canDeleteLedger(id: string) {
-    const ledger = await (prisma as any).ledger.findUnique({
+async function canDeleteLedger(scoped: TenantScopedDb, id: string) {
+    const ledger = await scoped.ledger.findUnique({
         where: { id },
         include: {
             _count: { select: { children: true, journalLines: true } },
@@ -57,8 +60,8 @@ async function canDeleteLedger(id: string) {
 }
 
 // ─── Helper: Check if ledger can be deactivated ─────────────────────────────
-async function canDeactivateLedger(id: string) {
-    const ledger = await (prisma as any).ledger.findUnique({
+async function canDeactivateLedger(scoped: TenantScopedDb, id: string) {
+    const ledger = await scoped.ledger.findUnique({
         where: { id },
         include: {
             children: { where: { isActive: true }, select: { id: true, name: true } },
@@ -69,7 +72,7 @@ async function canDeactivateLedger(id: string) {
     if (ledger.children.length > 0) {
         return {
             allowed: false,
-            reason: `Cannot deactivate '${ledger.name}' because it has ${ledger.children.length} active child${ledger.children.length > 1 ? "ren" : ""}: ${ledger.children.map((c: any) => c.name).join(", ")}`,
+            reason: `Cannot deactivate '${ledger.name}' because it has ${ledger.children.length} active child${ledger.children.length > 1 ? "ren" : ""}: ${ledger.children.map((c) => c.name).join(", ")}`,
             activeChildren: ledger.children,
         };
     }
@@ -77,8 +80,8 @@ async function canDeactivateLedger(id: string) {
 }
 
 // ─── Helper: Check if ledger can be activated ────────────────────────────────
-async function canActivateLedger(id: string) {
-    const ledger = await (prisma as any).ledger.findUnique({
+async function canActivateLedger(scoped: TenantScopedDb, id: string) {
+    const ledger = await scoped.ledger.findUnique({
         where: { id },
         include: {
             parent: { select: { id: true, name: true, isActive: true } },
@@ -97,15 +100,15 @@ async function canActivateLedger(id: string) {
 }
 
 // ─── Helper: Recursively collect all descendant IDs ─────────────────────────
-async function getAllDescendantIds(parentId: string): Promise<string[]> {
-    const children = await (prisma as any).ledger.findMany({
+async function getAllDescendantIds(scoped: TenantScopedDb, parentId: string): Promise<string[]> {
+    const children = await scoped.ledger.findMany({
         where: { parentId, isActive: true },
         select: { id: true },
     });
     const ids: string[] = [];
     for (const child of children) {
         ids.push(child.id);
-        const descendantIds = await getAllDescendantIds(child.id);
+        const descendantIds = await getAllDescendantIds(scoped, child.id);
         ids.push(...descendantIds);
     }
     return ids;
@@ -117,8 +120,13 @@ export async function GET(
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
-        const { id } = await params;
-        const ledger = await (prisma as any).ledger.findUnique({
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
+                const { id } = await params;
+        const ledger = await scoped.ledger.findUnique({
             where: { id },
             include: {
                 parent: true,
@@ -131,8 +139,14 @@ export async function GET(
             },
         });
         if (!ledger) return NextResponse.json({ error: "Ledger not found" }, { status: 404 });
+        // Phase 3J Step 2: nested tenant-owned relations are not filtered
+        // by the root predicate; refuse to emit a mixed tree.
+        assertTenantOwnedTree(ledger, ctx);
         return NextResponse.json(ledger);
     } catch (error) {
+        if (error instanceof RouteTenantError) {
+            return NextResponse.json({ error: error.message }, { status: error.status });
+        }
         console.error("[GET /api/accounting/ledgers/[id]]", error);
         return NextResponse.json({ error: "Failed to fetch ledger" }, { status: 500 });
     }
@@ -144,31 +158,47 @@ export async function PUT(
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
         const body = await request.json();
         const parsed = ledgerSchema.parse(body);
 
-        const existingLedger = await (prisma as any).ledger.findUnique({ where: { id } });
-        if (existingLedger?.isSystemLedger) {
+        const existingLedger = await scoped.ledger.findUnique({ where: { id } });
+        if (!existingLedger) {
+            return NextResponse.json({ error: "Ledger not found" }, { status: 404 });
+        }
+        if (existingLedger.isSystemLedger) {
             return NextResponse.json({ error: "System ledgers cannot be modified via API" }, { status: 403 });
         }
 
-        const ledger = await (prisma as any).ledger.update({ where: { id }, data: parsed });
+        // Phase 3U-P10: reject foreign, self-parenting, and cyclic parents
+        // before the write, not after a mixed hierarchy has been stored.
+        await assertValidLedgerParent(scoped, id, parsed.parentId);
+
+        const ledger = await scoped.ledger.update({ where: { id }, data: parsed });
 
         // Update path/level if parent changed
-        if (parsed.parentId !== existingLedger?.parentId) {
-            await updateLedgerPathAndLevel(id);
+        if (parsed.parentId !== undefined && parsed.parentId !== existingLedger.parentId) {
+            await updateLedgerPathAndLevel(scoped, id);
         }
 
         return NextResponse.json(ledger);
-    } catch (error: any) {
-        console.error("[PUT /api/accounting/ledgers/[id]]", error);
-        if (error?.name === "ZodError") {
-            return NextResponse.json({ error: error.errors }, { status: 400 });
+    } catch (error) {
+        if (error instanceof RouteTenantError) {
+            return NextResponse.json({ error: error.message }, { status: error.status });
         }
+        if (error instanceof TenantScopeError) {
+            return NextResponse.json({ error: "Parent ledger not found" }, { status: 404 });
+        }
+        if (error instanceof z.ZodError) {
+            return NextResponse.json({ error: error.issues }, { status: 400 });
+        }
+        console.error("[PUT /api/accounting/ledgers/[id]]", error);
         return NextResponse.json({ error: "Failed to update ledger" }, { status: 500 });
     }
 }
@@ -179,8 +209,11 @@ export async function PATCH(
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
         const body = await request.json();
@@ -191,14 +224,14 @@ export async function PATCH(
         }
 
         if (action === "deactivate") {
-            const check = await canDeactivateLedger(id);
+            const check = await canDeactivateLedger(scoped, id);
             if (!check.allowed) {
                 if (cascade && check.activeChildren.length > 0) {
                     // Cascade deactivate: deactivate all descendants + self
-                    const descendantIds = await getAllDescendantIds(id);
+                    const descendantIds = await getAllDescendantIds(scoped, id);
                     const allIds = [id, ...descendantIds];
 
-                    await (prisma as any).ledger.updateMany({
+                    await scoped.ledger.updateMany({
                         where: { id: { in: allIds } },
                         data: { isActive: false },
                     });
@@ -219,7 +252,7 @@ export async function PATCH(
                 );
             }
 
-            await (prisma as any).ledger.update({
+            await scoped.ledger.update({
                 where: { id },
                 data: { isActive: false },
             });
@@ -227,7 +260,7 @@ export async function PATCH(
         }
 
         if (action === "activate") {
-            const check = await canActivateLedger(id);
+            const check = await canActivateLedger(scoped, id);
             if (!check.allowed) {
                 return NextResponse.json(
                     {
@@ -238,13 +271,16 @@ export async function PATCH(
                 );
             }
 
-            await (prisma as any).ledger.update({
+            await scoped.ledger.update({
                 where: { id },
                 data: { isActive: true },
             });
             return NextResponse.json({ success: true, message: "Ledger activated" });
         }
     } catch (error) {
+        if (error instanceof RouteTenantError) {
+            return NextResponse.json({ error: error.message }, { status: error.status });
+        }
         console.error("[PATCH /api/accounting/ledgers/[id]]", error);
         return NextResponse.json({ error: "Failed to update ledger status" }, { status: 500 });
     }
@@ -256,19 +292,25 @@ export async function DELETE(
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
 
-        const check = await canDeleteLedger(id);
+        const check = await canDeleteLedger(scoped, id);
         if (!check.allowed) {
             return NextResponse.json({ error: check.reason }, { status: 400 });
         }
 
-        await (prisma as any).ledger.delete({ where: { id } });
+        await scoped.ledger.delete({ where: { id } });
         return new NextResponse(null, { status: 204 });
     } catch (error) {
+        if (error instanceof RouteTenantError) {
+            return NextResponse.json({ error: error.message }, { status: error.status });
+        }
         console.error("[DELETE /api/accounting/ledgers/[id]]", error);
         return NextResponse.json({ error: "Failed to delete ledger" }, { status: 500 });
     }

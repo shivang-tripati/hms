@@ -6,15 +6,10 @@ import { HoldingTypeManagement } from "@/components/master-data/holding-type-man
 import { HsnCodeManagement } from "@/components/master-data/hsn-code-management";
 import { MapPin, Layers, Hash } from "lucide-react";
 
-import { auth } from "@/auth";
-import { redirect } from "next/navigation";
-import { UserRole } from "@prisma/client";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
 
 export default async function MasterDataPage() {
-    const session = await auth();
-    if (session?.user?.role !== UserRole.ADMIN) {
-        redirect("/login");
-    }
+    await requireTenantAdminPage();
 
     const [cities, holdingTypes, hsnCodes] = await Promise.all([
         apiFetch<any[]>("/api/master-data/cities?all=true", { revalidate: 60 }),

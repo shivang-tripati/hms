@@ -4,6 +4,7 @@ import { PageHeader } from "@/components/shared/page-header";
 import { apiFetch } from "@/lib/api";
 import { notFound } from "next/navigation";
 import { Pencil } from "lucide-react";
+import { requireTenantPage } from "@/lib/tenancy/page";
 
 interface EditSuggestionPageProps {
     params: {
@@ -12,6 +13,7 @@ interface EditSuggestionPageProps {
 }
 
 export default async function EditSuggestionPage({ params }: EditSuggestionPageProps) {
+    await requireTenantPage();
     const { id } = await params;
 
     let suggestion: any;

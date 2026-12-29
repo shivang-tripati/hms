@@ -1,11 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
+import { requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb, tenantTransaction } from "@/lib/tenancy/repository";
+import { assertTenantReferences } from "@/lib/tenancy/relations";
 import { holdingSchema } from "@/lib/validations";
 import { withErrorHandling } from "@/lib/api-wrapper";
-import { HoldingStatus, UserRole } from "@prisma/client";
+import { HoldingStatus } from "@prisma/client";
 
 export const GET = withErrorHandling(async () => {
-    const holdings = await prisma.holding.findMany({
+    const ctx = await requireActiveTenant();
+    const scoped = tenantDb(ctx);
+        
+    const holdings = await scoped.holding.findMany({
         include: {
             city: true,
             holdingType: true,
@@ -40,10 +46,14 @@ export const GET = withErrorHandling(async () => {
         ]
     }));
 
+    // Phase 3J Step 2: nested inspections/photos/contracts must be this tenant's.
+    assertTenantOwnedTree(holdings, ctx);
     return NextResponse.json(response);
 });
 
 export const POST = withErrorHandling(async (request: NextRequest) => {
+    const ctx = await requireActiveTenant();
+            
     const body = await request.json();
     const parsed = holdingSchema.parse(body);
     const suggestionId = body.suggestionId as string | undefined;
@@ -56,17 +66,21 @@ export const POST = withErrorHandling(async (request: NextRequest) => {
     const nextDue = new Date();
     nextDue.setDate(nextDue.getDate() + (parsed.maintenanceCycle || 90));
 
-    const holding = await prisma.$transaction(async (tx) => {
+    const holding = await tenantTransaction(ctx, async (tx) => {
+        // Phase 3D Slice 3: the suggestion lookup was UNSCOPED and could
         const newHolding = await tx.holding.create({
             data: {
                 ...rest,
                 status: derivedStatus,
                 nextMaintenanceDue: nextDue,
+                // Phase 3Q: holdings.tenantId is NOT NULL. The scoped delegate
+                // stamps it; stating it keeps the requirement type-enforced.
+                tenantId: ctx.organizationId,
             },
         });
 
         if (images && images.length > 0) {
-            await (tx as any).holdingPhoto.createMany({
+            await tx.holdingPhoto.createMany({
                 data: images.map((img: any) => ({
                     url: typeof img === "string" ? img : img.url,
                     holdingId: newHolding.id,
@@ -74,6 +88,10 @@ export const POST = withErrorHandling(async (request: NextRequest) => {
                     uploadedById: session.user?.id || null,
                     latitude: typeof img === "object" ? img.latitude : null,
                     longitude: typeof img === "object" ? img.longitude : null,
+                    // Phase 3J: holding_photos.tenantId is NOT NULL, and the
+                    // scoped delegate would stamp it anyway — stating it here
+                    // makes the requirement explicit and type-enforced.
+                    tenantId: ctx.organizationId,
                 }))
             });
         }
@@ -99,4 +117,4 @@ export const POST = withErrorHandling(async (request: NextRequest) => {
     });
 
     return NextResponse.json(holding, { status: 201 });
-}, { allowedRoles: [UserRole.ADMIN] });
+}, { allowedTenantRoles: ["OWNER", "ADMIN"] });

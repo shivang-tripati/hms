@@ -9,7 +9,8 @@ import { formatArea, formatDate, formatEnum } from "@/lib/utils";
 import { MapPin, Ruler, Lightbulb, Clock, Pencil, CalendarClock, Navigation, ClipboardCheck, User, ExternalLink } from "lucide-react";
 import Link from "next/link";
 import { Separator } from "@/components/ui/separator";
-import { auth } from "@/auth";
+import { requireTenantPage } from "@/lib/tenancy/page";
+import { isTenantAdmin } from "@/lib/tenancy/route";
 import { PhotoGallery } from "@/components/shared/photo-gallery";
 import { InspectionHistory } from "@/components/holdings/inspection-history";
 import { MaintenanceHistory } from "@/components/holdings/maintenance-history";
@@ -24,8 +25,8 @@ interface HoldingDetailsPageProps {
 }
 
 export default async function HoldingDetailsPage({ params }: HoldingDetailsPageProps) {
-    const session = await auth();
-    const role = session?.user?.role;
+    const ctx = await requireTenantPage();
+    const isAdmin = isTenantAdmin(ctx);
     const { id } = await params;
     let holding: any;
     try {
@@ -68,13 +69,11 @@ export default async function HoldingDetailsPage({ params }: HoldingDetailsPageP
                 </div>
                 <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
                     <StatusBadge status={holding.status} className="h-9 px-4" />
-                    {(role === "ADMIN" || role === "STAFF") && (
-                        <Button asChild variant="outline" size="sm" className="h-9 bg-amber-50 hover:bg-amber-100 border-amber-200 text-amber-700 flex-1 sm:flex-none">
-                            <Link href={`/holdings/${id}/inspect`}>
-                                <ClipboardCheck className="mr-2 h-4 w-4" /> Report Inspection
-                            </Link>
-                        </Button>
-                    )}
+                    <Button asChild variant="outline" size="sm" className="h-9 bg-amber-50 hover:bg-amber-100 border-amber-200 text-amber-700 flex-1 sm:flex-none">
+                        <Link href={`/holdings/${id}/inspect`}>
+                            <ClipboardCheck className="mr-2 h-4 w-4" /> Report Inspection
+                        </Link>
+                    </Button>
                     {holding.latitude && holding.longitude && (
                         <Button asChild variant="outline" size="sm" className="h-9 flex-1 sm:flex-none">
                             <a
@@ -86,7 +85,7 @@ export default async function HoldingDetailsPage({ params }: HoldingDetailsPageP
                             </a>
                         </Button>
                     )}
-                    {role === "ADMIN" && (
+                    {isAdmin && (
                         <Button asChild variant="outline" size="sm" className="h-9 flex-1 sm:flex-none">
                             <Link href={`/holdings/${id}/edit`}>
                                 <Pencil className="mr-2 h-4 w-4" /> Edit
@@ -96,7 +95,7 @@ export default async function HoldingDetailsPage({ params }: HoldingDetailsPageP
                 </div>
             </div>
 
-            {role === "ADMIN" && (isExpiringSoon || isExpired) && (
+            {isAdmin && (isExpiringSoon || isExpired) && (
                 <Alert variant={isExpired ? "destructive" : "default"} className={isExpired ? "" : "border-amber-200 bg-amber-50 text-amber-900"}>
                     <AlertCircle className="h-4 w-4" />
                     <AlertTitle>{isExpired ? "Contract Expired" : "Contract Expiring Soon"}</AlertTitle>
@@ -170,7 +169,7 @@ export default async function HoldingDetailsPage({ params }: HoldingDetailsPageP
                 </Card>
 
                 {/* Booking Status Card */}
-                {role === "ADMIN" && (
+                {isAdmin && (
                     <Card className="col-span-1 shadow-sm border-border/60">
                         <CardHeader className="pb-3">
                             <CardTitle className="text-base flex items-center gap-2">
@@ -252,7 +251,7 @@ export default async function HoldingDetailsPage({ params }: HoldingDetailsPageP
                 </div>
 
                 {/* Contract History (Admin Only) */}
-                {role === "ADMIN" && (
+                {isAdmin && (
                     <div className="col-span-1 md:col-span-3">
                         <ContractHistory contracts={holding.ownershipContracts || []} />
                     </div>
@@ -262,7 +261,7 @@ export default async function HoldingDetailsPage({ params }: HoldingDetailsPageP
 
 
                 {/* Maintenance History (Admin Only) */}
-                {role === "ADMIN" && (
+                {isAdmin && (
                     <div className="col-span-1 md:col-span-3">
                         <MaintenanceHistory records={holding.maintenanceRecords || []} />
                     </div>
@@ -270,7 +269,7 @@ export default async function HoldingDetailsPage({ params }: HoldingDetailsPageP
 
 
                 {/* Vendor Details */}
-                {role === "ADMIN" && holding.vendor && (
+                {isAdmin && holding.vendor && (
                     <Card className="col-span-1 md:col-span-3 shadow-sm border-border/60">
                         <CardHeader className="pb-3 border-b bg-muted/30">
                             <CardTitle className="text-base flex items-center gap-2">

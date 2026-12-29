@@ -36,24 +36,22 @@ async function main() {
 
     const admin = await prisma.user.upsert({
         where: { email: process.env.ADMIN_EMAIL || "admin@hms.com" },
-        update: { password: hashedPasswordAdmin, plainPassword: process.env.ADMIN_PASSWORD || "admin123" },
+        update: { password: hashedPasswordAdmin, plainPassword: null },
         create: {
             email: process.env.ADMIN_EMAIL || "admin@hms.com",
             name: process.env.ADMIN_NAME || "Admin User",
             password: hashedPasswordAdmin,
-            plainPassword: process.env.ADMIN_PASSWORD || "admin123",
             role: "ADMIN",
         },
     });
 
     const staff = await prisma.user.upsert({
         where: { email: process.env.STAFF_EMAIL || "staff@hms.com" },
-        update: { password: hashedPasswordStaff, plainPassword: process.env.STAFF_PASSWORD || "staff123" },
+        update: { password: hashedPasswordStaff, plainPassword: null },
         create: {
             email: process.env.STAFF_EMAIL || "staff@hms.com",
             name: process.env.STAFF_NAME || "Staff User",
             password: hashedPasswordStaff,
-            plainPassword: process.env.STAFF_PASSWORD || "staff123",
             role: "STAFF",
         },
     });

@@ -1,12 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb, tenantTransaction } from "@/lib/tenancy/repository";
 import { clientSchema } from "@/lib/validations";
 
 export async function GET(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const { id } = await params;
-        const client = await prisma.client.findUnique({
+        const ctx = await requireActiveTenant();
+        const scoped = tenantDb(ctx);
+                const { id } = await params;
+        const client = await scoped.client.findUnique({
             where: { id },
             include: {
                 city: true,
@@ -19,8 +22,13 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
             },
         });
         if (!client) return NextResponse.json({ error: "Not found" }, { status: 404 });
+        // Phase 3H: the root is tenant-scoped, but `include` relations are not.
+        // Refuse to emit a client carrying another tenant's bookings/invoices.
+        assertTenantOwnedTree(client, ctx);
         return NextResponse.json(client);
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/clients/[id]]", error);
         return NextResponse.json({ error: "Failed to fetch client" }, { status: 500 });
     }
@@ -28,8 +36,11 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
         const body = await request.json();
@@ -37,7 +48,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
         // 1. Duplicate checks for PAN and GSTIN
         if (parsed.panNumber) {
-            const existingPan = await prisma.client.findFirst({
+            const existingPan = await scoped.client.findFirst({
                 where: { panNumber: parsed.panNumber, NOT: { id } },
                 select: { id: true }
             });
@@ -45,7 +56,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
         }
 
         if (parsed.gstNumber && parsed.gstNumber.trim() !== "") {
-            const existingGst = await prisma.client.findFirst({
+            const existingGst = await scoped.client.findFirst({
                 where: { gstNumber: parsed.gstNumber, NOT: { id } },
                 select: { id: true }
             });
@@ -53,7 +64,9 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
         }
 
         // 2. Update Client and optionally update Ledger name
-        const client = await prisma.$transaction(async (tx) => {
+        const client = await tenantTransaction(ctx, async (tx) => {
+        // Phase 3L: tx is the tenant-scoped transaction client; the raw
+        // Prisma client is no longer reachable from here.
             const updatedClient = await tx.client.update({
                 where: { id },
                 data: parsed
@@ -71,23 +84,28 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
         return NextResponse.json(client);
     } catch (error: any) {
-        console.error("[PUT /api/clients/[id]]", error);
         if (error?.name === "ZodError") {
             return NextResponse.json({ error: error.errors }, { status: 400 });
         }
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
+        console.error("[PUT /api/clients/[id]]", error);
         return NextResponse.json({ error: "Failed to update client" }, { status: 500 });
     }
 }
 
 export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
 
         // Safety checks
-        const client = await prisma.client.findUnique({
+        const client = await scoped.client.findUnique({
             where: { id },
             include: {
                 _count: {
@@ -132,9 +150,11 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
             }, { status: 400 });
         }
 
-        await prisma.client.delete({ where: { id } });
+        await scoped.client.delete({ where: { id } });
         return new NextResponse(null, { status: 204 });
     } catch (error: any) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[DELETE /api/clients/[id]]", error);
         return NextResponse.json({ error: error.message || "Failed to delete client" }, { status: 500 });
     }

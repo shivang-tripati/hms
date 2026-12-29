@@ -4,6 +4,7 @@ import { PageHeader } from "@/components/shared/page-header";
 import { apiFetch } from "@/lib/api";
 import { notFound } from "next/navigation";
 import { Pencil } from "lucide-react";
+import { requireTenantAdminPage } from "@/lib/tenancy/page";
 
 interface EditAdvertisementPageProps {
     params: Promise<{
@@ -12,6 +13,7 @@ interface EditAdvertisementPageProps {
 }
 
 export default async function EditAdvertisementPage({ params }: EditAdvertisementPageProps) {
+    await requireTenantAdminPage();
     const { id } = await params;
 
     let advertisement: any;

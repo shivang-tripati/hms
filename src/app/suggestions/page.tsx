@@ -5,8 +5,10 @@ import { Button } from "@/components/ui/button";
 import { Plus, MapPin } from "lucide-react";
 import Link from "next/link";
 import { SuggestionsListClient } from "@/components/suggestions/suggestions-list";
+import { requireTenantPage } from "@/lib/tenancy/page";
 
 export default async function SuggestionsPage() {
+    await requireTenantPage();
     const suggestions = await apiFetch<any[]>("/api/location-suggestions");
 
     return (

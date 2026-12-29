@@ -11,7 +11,8 @@ import Link from "next/link";
 import { Separator } from "@/components/ui/separator";
 import { SuggestionStatusActions } from "@/components/suggestions/suggestion-status-actions";
 import { PhotoGallery } from "@/components/shared/photo-gallery";
-import { auth } from "@/auth";
+import { requireTenantPage } from "@/lib/tenancy/page";
+import { isTenantAdmin } from "@/lib/tenancy/route";
 
 interface SuggestionDetailsPageProps {
     params: {
@@ -20,8 +21,8 @@ interface SuggestionDetailsPageProps {
 }
 
 export default async function SuggestionDetailsPage({ params }: SuggestionDetailsPageProps) {
-    const session = await auth();
-    const role = session?.user?.role;
+    const ctx = await requireTenantPage();
+    const isAdmin = isTenantAdmin(ctx);
     const { id } = await params;
 
     let suggestion: any;
@@ -46,10 +47,10 @@ export default async function SuggestionDetailsPage({ params }: SuggestionDetail
                 />
                 <div className="flex items-center gap-2">
                     <StatusBadge status={suggestion.status} />
-                    {role === "ADMIN" && suggestion.status === "PENDING" && (
+                    {isAdmin && suggestion.status === "PENDING" && (
                         <SuggestionStatusActions id={id} />
                     )}
-                    {role === "ADMIN" && suggestion.status === "ACCEPTED" && !suggestion.holdingId && (
+                    {isAdmin && suggestion.status === "ACCEPTED" && !suggestion.holdingId && (
                         <Button asChild size="sm">
                             <Link href={`/holdings/new?suggestionId=${suggestion.id}&address=${encodeURIComponent(suggestion.address)}&cityId=${suggestion.cityId}&lat=${suggestion.latitude || ""}&lng=${suggestion.longitude || ""}${suggestion.landmark ? `&landmark=${encodeURIComponent(suggestion.landmark)}` : ""}${suggestion.photos?.length ? `&photos=${encodeURIComponent(JSON.stringify(suggestion.photos))}` : ""}`}>
                                 Convert to Holding <ArrowRight className="ml-2 h-4 w-4" />

@@ -10,6 +10,7 @@ import { Users, Phone, Mail, MapPin, Receipt, CalendarClock, Pencil, Paperclip, 
 import Link from "next/link";
 import { Separator } from "@/components/ui/separator";
 import { ClientDeleteButton } from "@/components/clients/client-delete-button";
+import { requireTenantPage } from "@/lib/tenancy/page";
 
 
 interface ClientDetailsPageProps {
@@ -19,6 +20,7 @@ interface ClientDetailsPageProps {
 }
 
 export default async function ClientDetailsPage({ params }: ClientDetailsPageProps) {
+    await requireTenantPage();
     const { id } = await params;
     let client: any;
     try {

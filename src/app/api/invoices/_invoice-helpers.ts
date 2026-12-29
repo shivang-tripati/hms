@@ -1,9 +1,19 @@
-import { prisma } from "@/lib/db";
+import type { TenantScopedDb } from "@/lib/tenancy/repository";
 
-type PrismaDb = typeof prisma;
+/**
+ * Invoice pre-write guards.
+ *
+ * Phase 3M: both helpers now REQUIRE a tenant-scoped client. They previously
+ * accepted `typeof prisma`, and both invoice routes passed the raw singleton —
+ * so `assertBookingsNotAlreadyBilled` read EVERY tenant's invoices, and its
+ * error message disclosed the matching `invoiceNumber`, which could belong to
+ * another tenant. Typing the parameter as `TenantScopedDb` makes the unscoped
+ * call a compile error rather than a silent leak.
+ */
+type ScopedDb = Pick<TenantScopedDb, "booking" | "invoice">;
 
 export async function assertBookingsBelongToClient(
-    db: PrismaDb,
+    db: ScopedDb,
     clientId: string,
     items: { bookingId?: string }[],
 ): Promise<void> {
@@ -18,7 +28,7 @@ export async function assertBookingsBelongToClient(
 }
 
 export async function assertBookingsNotAlreadyBilled(
-    db: PrismaDb,
+    db: ScopedDb,
     bookingIds: string[],
     excludeInvoiceId?: string,
 ): Promise<void> {

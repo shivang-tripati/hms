@@ -1,0 +1,26 @@
+name: test
+
+# Runs the Phase 1 safety harness: unit + integration tests against a
+# disposable PostgreSQL container. No production credentials required.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      # tests/global-setup.ts creates this container, applies migrations
+      # and seeds fixtures automatically.
+      - run: npm test

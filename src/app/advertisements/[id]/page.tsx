@@ -9,7 +9,8 @@ import { formatDate } from "@/lib/utils";
 import { Megaphone, Calendar, ImageIcon, User, Pencil, MapPin, Link as LinkIcon } from "lucide-react";
 import Link from "next/link";
 import { Separator } from "@/components/ui/separator";
-import { auth } from "@/auth";
+import { requireTenantPage } from "@/lib/tenancy/page";
+import { isTenantAdmin } from "@/lib/tenancy/route";
 
 interface AdvertisementDetailsPageProps {
     params: {
@@ -18,8 +19,8 @@ interface AdvertisementDetailsPageProps {
 }
 
 export default async function AdvertisementDetailsPage({ params }: AdvertisementDetailsPageProps) {
-    const session = await auth();
-    const role = session?.user?.role;
+    const ctx = await requireTenantPage();
+    const isAdmin = isTenantAdmin(ctx);
     const { id } = await params;
 
     let advertisement: any;
@@ -43,7 +44,7 @@ export default async function AdvertisementDetailsPage({ params }: Advertisement
                 />
                 <div className="flex items-center gap-2">
                     <StatusBadge status={advertisement.status} />
-                    {role === "ADMIN" && (
+                    {isAdmin && (
                         <Button asChild variant="outline" size="sm">
                             <Link href={`/advertisements/${id}/edit`}>
                                 <Pencil className="mr-2 h-4 w-4" /> Edit
@@ -136,7 +137,7 @@ export default async function AdvertisementDetailsPage({ params }: Advertisement
                                     <span>{advertisement.booking?.client?.name}</span>
                                 </div>
                             </div>
-                            {role === "ADMIN" &&
+                            {isAdmin &&
                                 <>
                                     <Button asChild variant="link" className="px-0 h-auto" size="sm">
                                         <Link href={`/bookings/${advertisement.bookingId}`}>View Booking Records</Link>

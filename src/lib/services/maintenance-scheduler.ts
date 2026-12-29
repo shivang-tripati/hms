@@ -1,5 +1,16 @@
 import { prisma } from "@/lib/db";
 
+/**
+ * Phase 3O: a holding that carries no tenant cannot authorise a task.
+ *
+ * The lookup below is deliberately platform-wide (this is a cross-tenant cron),
+ * so it uses the RAW client. That makes the tenant stamp on the created task a
+ * copy of `holding.tenantId` - authoritative, never inferred from a caller,
+ * because this function takes no arguments at all.
+ *
+ * Fail closed rather than propagate: if the source holding has no tenant, no
+ * task is created. Creating one anyway would write an unowned tenant-owned row.
+ */
 export async function scheduleMaintenanceTasks() {
     const today = new Date();
 
@@ -20,8 +31,17 @@ export async function scheduleMaintenanceTasks() {
     }
 
     let createdCount = 0;
+    let skippedCount = 0;
 
     for (const holding of dueHoldings) {
+        // Phase 3O: refuse to create an unowned task. Once holdings.tenantId is
+        // NOT NULL this is unreachable via the ORM, but the raw read here is
+        // platform-wide and the guard documents the invariant explicitly.
+        if (!holding.tenantId) {
+            skippedCount++;
+            continue;
+        }
+
         // Check if there's already an active maintenance task to avoid duplicates
         const existingTask = await prisma.task.findFirst({
             where: {
@@ -47,11 +67,19 @@ export async function scheduleMaintenanceTasks() {
                     status: "PENDING",
                     scheduledDate: dueDate,
                     holdingId: holding.id,
+                    // The holding's own tenantId is the authoritative owner.
+                    // Nothing in this function can override it.
+                    tenantId: holding.tenantId,
                 }
             });
             createdCount++;
         }
     }
 
-    return { created: createdCount, totalDue: dueHoldings.length, message: `Created ${createdCount} maintenance tasks.` };
+    return {
+        created: createdCount,
+        skipped: skippedCount,
+        totalDue: dueHoldings.length,
+        message: `Created ${createdCount} maintenance tasks.`,
+    };
 }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
+import { errorResponse, requireActiveTenant } from "@/lib/tenancy/route";
+import { tenantDb, tenantTransaction } from "@/lib/tenancy/repository";
 import { auth } from "@/auth";
 import { taskExecutionSchema } from "@/lib/validations";
 
@@ -8,7 +9,9 @@ export async function POST(
     { params }: { params: Promise<{ id: string }> }
 ) {
     try {
-        const session = await auth();
+        const ctx = await requireActiveTenant();
+        const scoped = tenantDb(ctx);
+                        const session = await auth();
         if (!session) {
             return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
         }
@@ -40,7 +43,7 @@ export async function POST(
         const leftMeta = getMeta(parsed.leftViewUrl, parsed.latitude, parsed.longitude);
         const rightMeta = getMeta(parsed.rightViewUrl, parsed.latitude, parsed.longitude);
 
-        const holding = await prisma.holding.findUnique({
+        const holding = await scoped.holding.findUnique({
             where: { id: holdingId },
             select: { code: true, name: true }
         });
@@ -49,7 +52,9 @@ export async function POST(
             return NextResponse.json({ error: "Holding not found" }, { status: 404 });
         }
 
-        const result = await prisma.$transaction(async (tx) => {
+        const result = await tenantTransaction(ctx, async (tx) => {
+        // Phase 3L: tx is the tenant-scoped transaction client; the raw
+        // Prisma client is no longer reachable from here.
             // 1. Create an ad-hoc task
             const task = await tx.task.create({
                 data: {
@@ -62,6 +67,10 @@ export async function POST(
                     assignedToId: session.user.id,
                     holdingId: holdingId,
                     notes: parsed.remarks,
+                    // Phase 3U-P2: tasks.tenantId is NOT NULL. The scoped
+                    // transaction client stamps the same value; it is stated
+                    // explicitly so the create is type- and review-visible.
+                    tenantId: ctx.organizationId,
                 }
             });
 
@@ -70,6 +79,8 @@ export async function POST(
                 data: {
                     ...parsed,
                     taskId: task.id,
+                    // Phase 3M: task_executions.tenantId is NOT NULL.
+                    tenantId: ctx.organizationId,
                     performedById: session.user.id,
                     status: "UNDER_REVIEW",
                     frontViewUrl: frontMeta.url,
@@ -77,9 +88,9 @@ export async function POST(
                     rightViewUrl: rightMeta.url,
                     photos: {
                         create: [
-                            { url: frontMeta.url, viewType: "FRONT", uploadedByUserName: session.user.name, uploadedById: session.user.id, latitude: frontMeta.latitude, longitude: frontMeta.longitude },
-                            { url: leftMeta.url, viewType: "LEFT", uploadedByUserName: session.user.name, uploadedById: session.user.id, latitude: leftMeta.latitude, longitude: leftMeta.longitude },
-                            { url: rightMeta.url, viewType: "RIGHT", uploadedByUserName: session.user.name, uploadedById: session.user.id, latitude: rightMeta.latitude, longitude: rightMeta.longitude },
+                            { url: frontMeta.url, viewType: "FRONT", tenantId: ctx.organizationId, uploadedByUserName: session.user.name, uploadedById: session.user.id, latitude: frontMeta.latitude, longitude: frontMeta.longitude },
+                            { url: leftMeta.url, viewType: "LEFT", tenantId: ctx.organizationId, uploadedByUserName: session.user.name, uploadedById: session.user.id, latitude: leftMeta.latitude, longitude: leftMeta.longitude },
+                            { url: rightMeta.url, viewType: "RIGHT", tenantId: ctx.organizationId, uploadedByUserName: session.user.name, uploadedById: session.user.id, latitude: rightMeta.latitude, longitude: rightMeta.longitude },
                         ].filter(p => p.url)
                     }
                 }
@@ -90,10 +101,12 @@ export async function POST(
 
         return NextResponse.json(result, { status: 201 });
     } catch (error: any) {
-        console.error("[POST /api/holdings/[id]/inspections]", error);
         if (error.name === "ZodError") {
             return NextResponse.json({ error: error.errors }, { status: 400 });
         }
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
+        console.error("[POST /api/holdings/[id]/inspections]", error);
         return NextResponse.json({ error: "Failed to submit inspection" }, { status: 500 });
     }
 }

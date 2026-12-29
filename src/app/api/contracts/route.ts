@@ -1,19 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb } from "@/lib/tenancy/repository";
 import { ownershipContractSchema } from "@/lib/validations";
 
 export async function GET() {
     try {
-        const contracts = await prisma.ownershipContract.findMany({
+        const ctx = await requireActiveTenant();
+        const scoped = tenantDb(ctx);
+                const contracts = await scoped.ownershipContract.findMany({
             include: {
                 holding: { include: { city: true } },
                 vendor: { select: { id: true, name: true, phone: true } },
             },
             orderBy: { createdAt: "desc" },
         });
+        // Phase 3J Step 2: nested tenant-owned relations are not filtered
+        // by the root predicate; refuse to emit a mixed tree.
+        assertTenantOwnedTree(contracts, ctx);
         return NextResponse.json(contracts);
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/contracts]", error);
         return NextResponse.json({ error: "Failed to fetch contracts" }, { status: 500 });
     }
@@ -21,19 +29,22 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const body = await request.json();
         const parsed = ownershipContractSchema.parse(body);
-        const holding = await prisma.holding.findUnique({
+        const holding = await scoped.holding.findUnique({
             where: { id: parsed.holdingId },
             select: { id: true, vendorId: true },
         });
         if (!holding) return NextResponse.json({ error: "Holding not found" }, { status: 404 });
         if (holding.vendorId && holding.vendorId !== parsed.vendorId) {
             // Check if there's an active contract
-            const activeContract = await prisma.ownershipContract.findFirst({
+            const activeContract = await scoped.ownershipContract.findFirst({
                 where: { holdingId: parsed.holdingId, status: "ACTIVE" },
             });
             if (activeContract) {
@@ -41,7 +52,7 @@ export async function POST(request: NextRequest) {
             }
         }
         if (parsed.status === "ACTIVE") {
-            const existingActive = await prisma.ownershipContract.findFirst({
+            const existingActive = await scoped.ownershipContract.findFirst({
                 where: { holdingId: parsed.holdingId, status: "ACTIVE" },
                 select: { id: true },
             });
@@ -49,14 +60,16 @@ export async function POST(request: NextRequest) {
                 return NextResponse.json({ error: "An active contract already exists for this hoarding" }, { status: 409 });
             }
         }
-        const contract = await prisma.ownershipContract.create({
-            data: {
-                ...parsed,
-            },
+const contract = await scoped.ownershipContract.create({
+        data: {
+            ...parsed,
+            // Phase 3K: ownership_contracts.tenantId is NOT NULL.
+            tenantId: ctx.organizationId,
+        },
         });
 
         // Update holding status based on contract type
-        await prisma.holding.update({
+        await scoped.holding.update({
             where: { id: parsed.holdingId },
             data: { 
                 vendorId: parsed.vendorId, 
@@ -65,10 +78,12 @@ export async function POST(request: NextRequest) {
         });
         return NextResponse.json(contract, { status: 201 });
     } catch (error: any) {
-        console.error("[POST /api/contracts]", error);
         if (error?.name === "ZodError") {
             return NextResponse.json({ error: error.errors }, { status: 400 });
         }
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
+        console.error("[POST /api/contracts]", error);
         return NextResponse.json({ error: "Failed to create contract" }, { status: 500 });
     }
 }

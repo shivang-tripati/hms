@@ -14,7 +14,8 @@ import Link from "next/link";
 import { Separator } from "@/components/ui/separator";
 import { TaskReviewActions } from "@/components/tasks/task-review-actions";
 import { PhotoGallery } from "@/components/shared/photo-gallery";
-import { auth } from "@/auth";
+import { requireTenantPage } from "@/lib/tenancy/page";
+import { isTenantAdmin } from "@/lib/tenancy/route";
 
 const LOCKED_STATUSES = ["UNDER_REVIEW", "COMPLETED"];
 
@@ -23,8 +24,9 @@ interface TaskDetailsPageProps {
 }
 
 export default async function TaskDetailsPage({ params }: TaskDetailsPageProps) {
-    const session = await auth();
-    const role = session?.user?.role;
+    const ctx = await requireTenantPage();
+    const isStaff = ctx.role === "STAFF";
+    const isAdmin = isTenantAdmin(ctx);
     const { id } = await params;
 
     let task: any;
@@ -35,11 +37,10 @@ export default async function TaskDetailsPage({ params }: TaskDetailsPageProps) 
     }
     if (!task) notFound();
 
-    const canComplete = role === "STAFF" && (task.status === "PENDING" || task.status === "IN_PROGRESS");
-    const needsReview = role === "ADMIN" && task.status === "UNDER_REVIEW";
+    const canComplete = isStaff && (task.status === "PENDING" || task.status === "IN_PROGRESS");
+    const needsReview = isAdmin && task.status === "UNDER_REVIEW";
     const isBookingLinked = task.taskType === "INSTALLATION" || task.taskType === "MOUNTING";
     const isLocked = LOCKED_STATUSES.includes(task.status);
-    const isAdmin = role === "ADMIN";
     const canEdit = isAdmin && !isLocked;
 
     return (

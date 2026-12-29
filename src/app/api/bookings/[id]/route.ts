@@ -1,15 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb, type TenantScopedDb } from "@/lib/tenancy/repository";
 import { bookingSchema } from "@/lib/validations";
 
-async function checkAvailability(
+// Exported (unchanged logic) so the conflict rules can be regression-tested.
+export async function checkAvailability(
+    scoped: Pick<TenantScopedDb, "booking">,
     holdingId: string,
     startDate: Date,
     endDate: Date,
     excludeBookingId?: string,
 ): Promise<boolean> {
-    const collisions = await prisma.booking.count({
+    const collisions = await scoped.booking.count({
         where: {
             holdingId,
             status: { in: ["CONFIRMED", "ACTIVE"] },
@@ -22,8 +25,10 @@ async function checkAvailability(
 
 export async function GET(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const { id } = await params;
-        const booking = await prisma.booking.findUnique({
+        const ctx = await requireActiveTenant();
+        const scoped = tenantDb(ctx);
+                const { id } = await params;
+        const booking = await scoped.booking.findUnique({
             where: { id },
             include: {
                 client: true,
@@ -32,9 +37,14 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
                 invoices: true,
             },
         });
-        if (!booking) return NextResponse.json({ error: "Not found" }, { status: 404 });
+
+
+        // Phase 3H: nested tenant-owned relations must belong to this tenant.
+        assertTenantOwnedTree(booking, ctx);
         return NextResponse.json(booking);
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/bookings/[id]]", error);
         return NextResponse.json({ error: "Failed to fetch booking" }, { status: 500 });
     }
@@ -42,14 +52,18 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
         const body = await request.json();
         const parsed = bookingSchema.parse(body);
 
         const isAvailable = await checkAvailability(
+            scoped,
             parsed.holdingId,
             parsed.startDate,
             parsed.endDate,
@@ -62,37 +76,44 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
             );
         }
 
-        const booking = await prisma.booking.update({ where: { id }, data: parsed });
+        const booking = await scoped.booking.update({ where: { id }, data: parsed });
 
         if (parsed.status === "ACTIVE" || parsed.status === "CONFIRMED") {
-            await prisma.holding.update({ where: { id: parsed.holdingId }, data: { status: "BOOKED" } });
+            await scoped.holding.update({ where: { id: parsed.holdingId }, data: { status: "BOOKED" } });
 
         } else if (parsed.status === "CANCELLED" || parsed.status === "COMPLETED") {
-            await prisma.holding.update({ where: { id: parsed.holdingId }, data: { status: "AVAILABLE" } });
-            const advertisement = await prisma.advertisement.findFirst({ where: { bookingId: id } });
+            await scoped.holding.update({ where: { id: parsed.holdingId }, data: { status: "AVAILABLE" } });
+            const advertisement = await scoped.advertisement.findFirst({ where: { bookingId: id } });
             if (advertisement) {
-                await prisma.advertisement.update({ where: { id: advertisement.id }, data: { status: parsed.status === "CANCELLED" ? "REMOVED" : "COMPLETED" } });
+                await scoped.advertisement.update({ where: { id: advertisement.id }, data: { status: parsed.status === "CANCELLED" ? "REMOVED" : "COMPLETED" } });
             }
         }
         return NextResponse.json(booking);
     } catch (error: any) {
-        console.error("[PUT /api/bookings/[id]]", error);
         if (error?.name === "ZodError") {
             return NextResponse.json({ error: error.errors }, { status: 400 });
         }
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
+        console.error("[PUT /api/bookings/[id]]", error);
         return NextResponse.json({ error: "Failed to update booking" }, { status: 500 });
     }
 }
 
 export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
-        await prisma.booking.delete({ where: { id } });
+        await scoped.booking.delete({ where: { id } });
         return new NextResponse(null, { status: 204 });
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[DELETE /api/bookings/[id]]", error);
         return NextResponse.json({ error: "Failed to delete booking" }, { status: 500 });
     }

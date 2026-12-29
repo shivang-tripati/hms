@@ -1,4 +1,4 @@
-import { prisma } from "@/lib/db";
+import type { TenantScopedDb } from "@/lib/tenancy/repository";
 import type {
   ClientSummary,
   ClientListReport,
@@ -14,11 +14,12 @@ import type {
   AnalyticsOverview,
 } from "./report-types";
 
-// ═══════════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 // CLIENT REPORTS
-// ═══════════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
-export async function getClientListReport(filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<ClientListReport> {
+/** `db` MUST be a tenant-scoped client (`tenantDb(ctx)`); it is required, not defaulted. */
+export async function getClientListReport(db: TenantScopedDb, filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<ClientListReport> {
   const searchFilter = filters?.search
     ? {
       OR: [
@@ -36,7 +37,7 @@ export async function getClientListReport(filters?: { startDate?: Date; endDate?
   const invoiceFilter = Object.keys(dateFilter).length > 0 ? { invoiceDate: dateFilter } : {};
   const bookingFilter = Object.keys(dateFilter).length > 0 ? { createdAt: dateFilter } : {};
 
-  const clients = await prisma.client.findMany({
+  const clients = await db.client.findMany({
     where: { isActive: true, ...searchFilter },
     include: {
       bookings: {
@@ -129,9 +130,10 @@ export async function getClientListReport(filters?: { startDate?: Date; endDate?
 }
 
 export async function getClientDetail(
+  db: TenantScopedDb,
   clientId: string
 ): Promise<{ summary: ClientSummary; recentActivity: ClientRecentActivity } | null> {
-  const client = await prisma.client.findUnique({
+  const client = await db.client.findUnique({
     where: { id: clientId },
     include: {
       bookings: {
@@ -221,11 +223,11 @@ export async function getClientDetail(
   return { summary, recentActivity };
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 // HOLDING REPORTS
-// ═══════════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
-export async function getHoldingOccupancy(filters?: { search?: string }): Promise<HoldingOccupancy> {
+export async function getHoldingOccupancy(db: TenantScopedDb, filters?: { search?: string }): Promise<HoldingOccupancy> {
   const searchFilter = filters?.search
     ? {
       OR: [
@@ -237,11 +239,11 @@ export async function getHoldingOccupancy(filters?: { search?: string }): Promis
 
   const [total, available, booked, underMaintenance, inactive] =
     await Promise.all([
-      prisma.holding.count({ where: searchFilter }),
-      prisma.holding.count({ where: { status: "AVAILABLE", ...searchFilter } }),
-      prisma.holding.count({ where: { status: "BOOKED", ...searchFilter } }),
-      prisma.holding.count({ where: { status: "UNDER_MAINTENANCE", ...searchFilter } }),
-      prisma.holding.count({ where: { status: "INACTIVE", ...searchFilter } }),
+      db.holding.count({ where: searchFilter }),
+      db.holding.count({ where: { status: "AVAILABLE", ...searchFilter } }),
+      db.holding.count({ where: { status: "BOOKED", ...searchFilter } }),
+      db.holding.count({ where: { status: "UNDER_MAINTENANCE", ...searchFilter } }),
+      db.holding.count({ where: { status: "INACTIVE", ...searchFilter } }),
     ]);
 
   return {
@@ -254,7 +256,7 @@ export async function getHoldingOccupancy(filters?: { search?: string }): Promis
   };
 }
 
-export async function getHoldingsSummary(filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<HoldingSummary[]> {
+export async function getHoldingsSummary(db: TenantScopedDb, filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<HoldingSummary[]> {
   const searchFilter = filters?.search
     ? {
       OR: [
@@ -273,7 +275,7 @@ export async function getHoldingsSummary(filters?: { startDate?: Date; endDate?:
   const maintenanceFilter = Object.keys(dateFilter).length > 0 ? { performedDate: dateFilter } : {};
   const invoiceFilter = Object.keys(dateFilter).length > 0 ? { invoiceDate: dateFilter } : {};
 
-  const holdings = await prisma.holding.findMany({
+  const holdings = await db.holding.findMany({
     where: searchFilter,
     include: {
       city: { select: { name: true } },
@@ -415,11 +417,11 @@ export async function getHoldingsSummary(filters?: { startDate?: Date; endDate?:
   });
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 // MAINTENANCE REPORTS
-// ═══════════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
-export async function getRecentMaintenanceRecords(filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<
+export async function getRecentMaintenanceRecords(db: TenantScopedDb, filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<
   MaintenanceRecordItem[]
 > {
   const searchFilter = filters?.search
@@ -438,7 +440,7 @@ export async function getRecentMaintenanceRecords(filters?: { startDate?: Date; 
     ...(filters?.endDate ? { lte: filters.endDate } : {}),
   };
 
-  const records = await prisma.maintenanceRecord.findMany({
+  const records = await db.maintenanceRecord.findMany({
     where: {
       ...searchFilter,
       ...(Object.keys(dateFilter).length > 0 ? { performedDate: dateFilter } : {}),
@@ -463,7 +465,7 @@ export async function getRecentMaintenanceRecords(filters?: { startDate?: Date; 
   }));
 }
 
-export async function getUpcomingMaintenance(filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<
+export async function getUpcomingMaintenance(db: TenantScopedDb, filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<
   UpcomingMaintenance[]
 > {
   const now = new Date();
@@ -484,7 +486,7 @@ export async function getUpcomingMaintenance(filters?: { startDate?: Date; endDa
     ...(filters?.endDate ? { lte: filters.endDate } : {}),
   };
 
-  const tasks = await prisma.task.findMany({
+  const tasks = await db.task.findMany({
     where: {
       taskType: "MAINTENANCE",
       status: { in: ["PENDING", "IN_PROGRESS"] },
@@ -510,7 +512,7 @@ export async function getUpcomingMaintenance(filters?: { startDate?: Date; endDa
   }));
 }
 
-export async function getMaintenanceMonthlyCosts(filters?: { startDate?: Date; endDate?: Date }): Promise<
+export async function getMaintenanceMonthlyCosts(db: TenantScopedDb, filters?: { startDate?: Date; endDate?: Date }): Promise<
   MaintenanceMonthlyCost[]
 > {
   // Get last 12 months of maintenance costs OR within filtered range
@@ -520,7 +522,7 @@ export async function getMaintenanceMonthlyCosts(filters?: { startDate?: Date; e
   const startDate = filters?.startDate || defaultStartDate;
   const endDateFilter = filters?.endDate ? { lte: filters.endDate } : {};
 
-  const records = await prisma.maintenanceRecord.findMany({
+  const records = await db.maintenanceRecord.findMany({
     where: {
       performedDate: { gte: startDate, ...endDateFilter },
       status: { not: "CANCELLED" },
@@ -546,11 +548,11 @@ export async function getMaintenanceMonthlyCosts(filters?: { startDate?: Date; e
   }));
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 // TASK REPORTS
-// ═══════════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
-export async function getTaskTypeCounts(filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<TaskTypeCount[]> {
+export async function getTaskTypeCounts(db: TenantScopedDb, filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<TaskTypeCount[]> {
   const dateFilter = {
     ...(filters?.startDate ? { gte: filters.startDate } : {}),
     ...(filters?.endDate ? { lte: filters.endDate } : {}),
@@ -560,7 +562,7 @@ export async function getTaskTypeCounts(filters?: { startDate?: Date; endDate?: 
     ? { title: { contains: filters.search, mode: "insensitive" as const } }
     : {};
 
-  const tasks = await prisma.task.findMany({
+  const tasks = await db.task.findMany({
     where: {
       ...(Object.keys(dateFilter).length > 0 ? { createdAt: dateFilter } : {}),
       ...searchFilter,
@@ -587,7 +589,7 @@ export async function getTaskTypeCounts(filters?: { startDate?: Date; endDate?: 
   }));
 }
 
-export async function getTaskCompletionMetrics(filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<
+export async function getTaskCompletionMetrics(db: TenantScopedDb, filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<
   TaskCompletionMetrics[]
 > {
   const dateFilter = {
@@ -604,7 +606,7 @@ export async function getTaskCompletionMetrics(filters?: { startDate?: Date; end
     ? { title: { contains: filters.search, mode: "insensitive" as const } }
     : {};
 
-  const tasks = await prisma.task.findMany({
+  const tasks = await db.task.findMany({
     where: {
       completedDate: completedDateFilter,
       ...searchFilter,
@@ -635,7 +637,7 @@ export async function getTaskCompletionMetrics(filters?: { startDate?: Date; end
   });
 
   // Also get total tasks per type
-  const allTasks = await prisma.task.groupBy({
+  const allTasks = await db.task.groupBy({
     by: ["taskType"],
     where: {
       ...(Object.keys(dateFilter).length > 0 ? { createdAt: dateFilter } : {}),
@@ -659,7 +661,7 @@ export async function getTaskCompletionMetrics(filters?: { startDate?: Date; end
   }));
 }
 
-export async function getTaskCostVariance(filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<TaskCostVariance[]> {
+export async function getTaskCostVariance(db: TenantScopedDb, filters?: { startDate?: Date; endDate?: Date; search?: string }): Promise<TaskCostVariance[]> {
   const dateFilter = {
     ...(filters?.startDate ? { gte: filters.startDate } : {}),
     ...(filters?.endDate ? { lte: filters.endDate } : {}),
@@ -669,7 +671,7 @@ export async function getTaskCostVariance(filters?: { startDate?: Date; endDate?
     ? { title: { contains: filters.search, mode: "insensitive" as const } }
     : {};
 
-  const tasks = await prisma.task.findMany({
+  const tasks = await db.task.findMany({
     where: {
       estimatedCost: { not: null },
       actualCost: { not: null },
@@ -709,11 +711,11 @@ export async function getTaskCostVariance(filters?: { startDate?: Date; endDate?
   }));
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 // ANALYTICS OVERVIEW (Dashboard)
-// ═══════════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
-export async function getAnalyticsOverview(): Promise<AnalyticsOverview> {
+export async function getAnalyticsOverview(db: TenantScopedDb): Promise<AnalyticsOverview> {
   const now = new Date();
   const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
   const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0);
@@ -735,31 +737,31 @@ export async function getAnalyticsOverview(): Promise<AnalyticsOverview> {
     topClientsRaw,
   ] = await Promise.all([
     // Total invoiced revenue
-    prisma.invoice.aggregate({
+    db.invoice.aggregate({
       _sum: { totalAmount: true },
       where: { status: { not: "CANCELLED" } },
     }),
     // Total pending
-    prisma.invoice.aggregate({
+    db.invoice.aggregate({
       _sum: { totalAmount: true, paidAmount: true },
       where: {
         status: { in: ["SENT", "PARTIALLY_PAID", "OVERDUE"] },
       },
     }),
     // Active bookings
-    prisma.booking.count({
+    db.booking.count({
       where: {
         status: { in: ["CONFIRMED", "ACTIVE"] },
       },
     }),
-    prisma.client.count({ where: { isActive: true } }),
-    prisma.holding.count(),
-    prisma.holding.count({ where: { status: "BOOKED" } }),
-    prisma.task.count({
+    db.client.count({ where: { isActive: true } }),
+    db.holding.count(),
+    db.holding.count({ where: { status: "BOOKED" } }),
+    db.task.count({
       where: { status: { in: ["PENDING", "IN_PROGRESS"] } },
     }),
     // Maintenance cost this month
-    prisma.maintenanceRecord.aggregate({
+    db.maintenanceRecord.aggregate({
       _sum: { cost: true },
       where: {
         performedDate: { gte: startOfMonth, lte: endOfMonth },
@@ -767,7 +769,7 @@ export async function getAnalyticsOverview(): Promise<AnalyticsOverview> {
       },
     }),
     // Revenue by month (last 12 months)
-    prisma.invoice.findMany({
+    db.invoice.findMany({
       where: {
         invoiceDate: { gte: twelveMonthsAgo },
         status: { not: "CANCELLED" },
@@ -775,11 +777,11 @@ export async function getAnalyticsOverview(): Promise<AnalyticsOverview> {
       select: { invoiceDate: true, totalAmount: true, paidAmount: true },
     }),
     // Bookings by status
-    prisma.booking.groupBy({ by: ["status"], _count: true }),
+    db.booking.groupBy({ by: ["status"], _count: true }),
     // Tasks by type
-    prisma.task.groupBy({ by: ["taskType"], _count: true }),
+    db.task.groupBy({ by: ["taskType"], _count: true }),
     // Top clients by revenue
-    prisma.client.findMany({
+    db.client.findMany({
       where: { isActive: true },
       include: {
         invoices: {

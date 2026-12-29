@@ -121,7 +121,7 @@ export function AddStaffModal() {
                                 <FormItem>
                                     <FormLabel>Login Password</FormLabel>
                                     <FormControl>
-                                        <Input placeholder="SecurePassword123" type="text" {...field} />
+                                        <Input placeholder="SecurePassword123" type="password" {...field} />
                                     </FormControl>
                                     <FormMessage />
                                 </FormItem>

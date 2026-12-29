@@ -1,6 +1,4 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
 import { invoiceUpsertPayloadSchema } from "@/lib/validations";
 import { buildPersistedLineItems, computeInvoiceHeaderTotals } from "@/lib/invoice-service";
 import { createInvoiceJournal } from "@/lib/accounting";
@@ -9,11 +7,16 @@ import {
     assertBookingsNotAlreadyBilled,
 } from "@/app/api/invoices/_invoice-helpers";
 import { withErrorHandling } from "@/lib/api-wrapper";
-import { UserRole } from "@prisma/client";
+import { requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb, tenantTransaction } from "@/lib/tenancy/repository";
+import { assertTenantReferences, invoiceRelations } from "@/lib/tenancy/relations";
 
 export const GET = withErrorHandling(async (_req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
+    const ctx = await requireActiveTenant();
     const { id } = await params;
-    const invoice = await prisma.invoice.findUnique({
+        // Phase 3B: tenant-scoped read; a foreign id returns null -> 404.
+    const invoice = await tenantDb(ctx).invoice.findUnique({
         where: { id },
         include: {
             client: true,
@@ -24,25 +27,32 @@ export const GET = withErrorHandling(async (_req: NextRequest, { params }: { par
         },
     });
     if (!invoice) return NextResponse.json({ error: "Not found" }, { status: 404 });
+    // Phase 3D Slice 2: the root is tenant-scoped, but Prisma does NOT filter
+    // `include` relations. Verify every nested row before returning.
+    assertTenantOwnedTree(invoice, ctx);
     return NextResponse.json(invoice);
-}, { allowedRoles: [UserRole.ADMIN] });
+}, { allowedTenantRoles: ["OWNER", "ADMIN"] });
 
 export const PUT = withErrorHandling(async (request: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
     const { id } = await params;
-    const body = await request.json();
+    const ctx = await requireActiveTenant();
+    const scoped = tenantDb(ctx);
+            const body = await request.json();
     const parsed = invoiceUpsertPayloadSchema.parse(body);
     const { items, ...rest } = parsed;
     const itemsProvided = Object.prototype.hasOwnProperty.call(body as object, "items");
-    
-    const existingInvoice = await prisma.invoice.findUnique({
+
+    // Phase 3B: ownership is verified through the tenant-scoped client, so an
+    // id belonging to another tenant is simply "Not found".
+    const existingInvoice = await scoped.invoice.findUnique({
         where: { id },
         select: { status: true, journalEntryId: true },
     });
-    
+
     if (!existingInvoice) {
         return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
-    
+
     if (existingInvoice.status === "SENT") {
         return NextResponse.json(
             { error: "Sent invoices are locked and cannot be edited" },
@@ -50,17 +60,28 @@ export const PUT = withErrorHandling(async (request: NextRequest, { params }: { 
         );
     }
 
+    await assertTenantReferences(
+        ctx,
+        invoiceRelations({
+            clientId: parsed.clientId,
+            bookingId: parsed.bookingId,
+            itemBookingIds: items?.map((row) => row.bookingId),
+        }),
+    );
+
     const bookingIdsToValidate = [
         parsed.bookingId,
         ...(items?.map((row) => row.bookingId).filter(Boolean) as string[]),
     ];
-    await assertBookingsNotAlreadyBilled(prisma, bookingIdsToValidate, id);
+    await assertBookingsNotAlreadyBilled(scoped, bookingIdsToValidate, id);
 
-    const invoice = await prisma.$transaction(async (tx) => {
+    const invoice = await tenantTransaction(ctx, async (tx) => {
+        // Phase 3L: tx is the tenant-scoped transaction client; the raw
+        // Prisma client is no longer reachable from here.
         let updatedInvoice;
         
         if (itemsProvided && items && items.length > 0) {
-            await assertBookingsBelongToClient(tx as any, parsed.clientId, items);
+            await assertBookingsBelongToClient(tx, parsed.clientId, items);
             const rates = {
                 cgstRate: parsed.cgstRate,
                 sgstRate: parsed.sgstRate,
@@ -89,7 +110,13 @@ export const PUT = withErrorHandling(async (request: NextRequest, { params }: { 
                     clientId: rest.clientId,
                     bookingId: rest.bookingId,
                     hsnCodeId: rest.hsnCodeId,
-                    items: { createMany: { data: persistedLines } },
+                    // Nested write: stamp tenantId per line (the wrapper
+                    // only forces it on the root data).
+                    items: {
+                        createMany: {
+                            data: persistedLines.map((l) => ({ ...l, tenantId: ctx.organizationId })),
+                        },
+                    },
                 },
                 include: {
                     items: { include: { hsnCode: true } },
@@ -128,18 +155,20 @@ export const PUT = withErrorHandling(async (request: NextRequest, { params }: { 
 
         // Atomic Journal Creation
         if (parsed.status === "SENT" && !existingInvoice.journalEntryId) {
-            await createInvoiceJournal(id, tx);
+            await createInvoiceJournal(id, tx, ctx);
         }
 
         return updatedInvoice;
     });
 
     return NextResponse.json(invoice);
-}, { allowedRoles: [UserRole.ADMIN] });
+}, { allowedTenantRoles: ["OWNER", "ADMIN"] });
 
 export const DELETE = withErrorHandling(async (_req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
+    const ctx = await requireActiveTenant();
     const { id } = await params;
-    const invoice = await prisma.invoice.findUnique({
+        // Phase 3B: ownership verified through the tenant-scoped client.
+    const invoice = await tenantDb(ctx).invoice.findUnique({
         where: { id },
         select: {
             id: true,
@@ -149,7 +178,9 @@ export const DELETE = withErrorHandling(async (_req: NextRequest, { params }: { 
     });
     if (!invoice) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-    await prisma.$transaction(async (tx) => {
+    await tenantTransaction(ctx, async (tx) => {
+        // Phase 3L: tx is the tenant-scoped transaction client; the raw
+        // Prisma client is no longer reachable from here.
         const receiptJournalIds = invoice.receipts
             .map((r) => r.journalEntryId)
             .filter((v): v is string => Boolean(v));
@@ -173,4 +204,4 @@ export const DELETE = withErrorHandling(async (_req: NextRequest, { params }: { 
         await tx.invoice.delete({ where: { id } });
     });
     return new NextResponse(null, { status: 204 });
-}, { allowedRoles: [UserRole.ADMIN] });
+}, { allowedTenantRoles: ["OWNER", "ADMIN"] });

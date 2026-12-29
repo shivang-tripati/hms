@@ -3,6 +3,7 @@ import { apiFetch } from "@/lib/api";
 import { PageHeader } from "@/components/shared/page-header";
 import { ReportInspectionForm } from "@/components/inspections/report-inspection-form";
 import { ClipboardCheck } from "lucide-react";
+import { requireTenantPage } from "@/lib/tenancy/page";
 
 interface InspectPageProps {
     params: {
@@ -11,6 +12,7 @@ interface InspectPageProps {
 }
 
 export default async function InspectPage({ params }: InspectPageProps) {
+    await requireTenantPage();
     const { id } = await params;
 
     let holding: any;

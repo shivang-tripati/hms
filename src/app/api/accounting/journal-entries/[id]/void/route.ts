@@ -1,17 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { tenantDb } from "@/lib/tenancy/repository";
 
 export async function POST(
     _request: NextRequest,
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
-        const entry = await (prisma as any).journalEntry.findUnique({
+        const entry = await scoped.journalEntry.findUnique({
             where: { id },
         });
 
@@ -20,7 +23,7 @@ export async function POST(
             return NextResponse.json({ error: "Entry is already void" }, { status: 400 });
         }
 
-        const updated = await (prisma as any).journalEntry.update({
+        const updated = await scoped.journalEntry.update({
             where: { id },
             data: { status: "VOID" },
             include: { lines: { include: { ledger: true } } },
@@ -28,6 +31,8 @@ export async function POST(
 
         return NextResponse.json(updated);
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[POST /api/accounting/journal-entries/[id]/void]", error);
         return NextResponse.json({ error: "Failed to void journal entry" }, { status: 500 });
     }

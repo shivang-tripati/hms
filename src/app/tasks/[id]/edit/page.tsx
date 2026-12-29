@@ -4,7 +4,8 @@ import { apiFetch } from "@/lib/api";
 import { PageHeader } from "@/components/shared/page-header";
 import { Pencil } from "lucide-react";
 import { TaskForm } from "@/components/tasks/task-form";
-import { auth } from "@/auth";
+import { requireTenantPage } from "@/lib/tenancy/page";
+import { isTenantAdmin } from "@/lib/tenancy/route";
 
 const LOCKED_STATUSES = ["UNDER_REVIEW", "COMPLETED"];
 
@@ -15,12 +16,10 @@ interface EditTaskPageProps {
 }
 
 export default async function EditTaskPage({ params }: EditTaskPageProps) {
-    const session = await auth();
-    const role = session?.user?.role;
+    const ctx = await requireTenantPage();
     const { id } = await params;
 
-    // ── Only ADMIN can access edit page ──
-    if (role !== "ADMIN") {
+    if (!isTenantAdmin(ctx)) {
         redirect(`/tasks/${id}`);
     }
 
@@ -73,7 +72,7 @@ export default async function EditTaskPage({ params }: EditTaskPageProps) {
                     advertisements={advertisements}
                     staff={staff}
                     suggestions={suggestions}
-                    role={role}
+                    role="ADMIN"
                 />
             </div>
         </div>

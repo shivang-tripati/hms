@@ -4,10 +4,14 @@ import {
   getTaskCompletionMetrics,
   getTaskCostVariance,
 } from "@/lib/reports";
-import { prisma } from "@/lib/db";
+import { requireActiveTenant } from "@/lib/tenancy/route";
+import { tenantDb } from "@/lib/tenancy/repository";
+import { withErrorHandling } from "@/lib/api-wrapper";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
 
-export async function GET(request: NextRequest) {
-  try {
+export const GET = withErrorHandling(async (request: NextRequest) => {
+    const ctx = await requireActiveTenant();
+    const scoped = tenantDb(ctx);
     const { searchParams } = new URL(request.url);
     const startDateStr = searchParams.get("startDate");
     const endDateStr = searchParams.get("endDate");
@@ -30,10 +34,10 @@ export async function GET(request: NextRequest) {
 
     const [taskTypeCounts, completionMetrics, costVariance, statusCounts] =
       await Promise.all([
-        getTaskTypeCounts(filters),
-        getTaskCompletionMetrics(filters),
-        getTaskCostVariance(filters),
-        prisma.task.groupBy({
+        getTaskTypeCounts(scoped, filters),
+        getTaskCompletionMetrics(scoped, filters),
+        getTaskCostVariance(scoped, filters),
+        scoped.task.groupBy({
           by: ["status"],
           where: {
             ...(Object.keys(dateFilter).length > 0 ? { createdAt: dateFilter } : {}),
@@ -56,7 +60,7 @@ export async function GET(request: NextRequest) {
       0
     );
 
-    return NextResponse.json({
+    const payload = {
       taskTypeCounts,
       completionMetrics,
       costVariance,
@@ -64,12 +68,8 @@ export async function GET(request: NextRequest) {
       completedTasks: statusMap["COMPLETED"] ?? 0,
       pendingTasks: statusMap["PENDING"] ?? 0,
       inProgressTasks: statusMap["IN_PROGRESS"] ?? 0,
-    });
-  } catch (error) {
-    console.error("[GET /api/reports/tasks]", error);
-    return NextResponse.json(
-      { error: "Failed to fetch task reports" },
-      { status: 500 }
-    );
-  }
-}
+    };
+    // Grouped counts and nested rows must belong to this tenant only.
+    assertTenantOwnedTree(payload, ctx);
+    return NextResponse.json(payload);
+}, { allowedTenantRoles: ["OWNER", "ADMIN"] });

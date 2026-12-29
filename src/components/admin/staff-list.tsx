@@ -1,6 +1,5 @@
 "use client";
 
-import { User } from "@prisma/client";
 import {
     Table,
     TableBody,
@@ -26,7 +25,7 @@ import {
 } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Eye, EyeOff, Trash2, KeyRound, Loader2, Search, X, Edit, Power, PowerOff } from "lucide-react";
+import { Trash2, KeyRound, Loader2, Search, X, Edit, Power, PowerOff } from "lucide-react";
 import {
     Select,
     SelectContent,
@@ -43,6 +42,14 @@ import { toast } from "sonner";
 import { apiFetch } from "@/lib/api";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMemo, useState } from "react";
+
+export interface TenantUser {
+    id: string;
+    name: string | null;
+    email: string;
+    role: "OWNER" | "ADMIN" | "STAFF";
+    isActive: boolean;
+}
 
 // --- Reset Password Modal ---
 
@@ -107,7 +114,7 @@ function ResetPasswordModal({ userId, userName, open, onOpenChange }: ResetPassw
                                 <FormItem>
                                     <FormLabel>New Password</FormLabel>
                                     <FormControl>
-                                        <Input placeholder="Enter new password" type="text" {...field} />
+                                        <Input placeholder="Enter new password" type="password" {...field} />
                                     </FormControl>
                                     <FormMessage />
                                 </FormItem>
@@ -120,7 +127,7 @@ function ResetPasswordModal({ userId, userName, open, onOpenChange }: ResetPassw
                                 <FormItem>
                                     <FormLabel>Confirm Password</FormLabel>
                                     <FormControl>
-                                        <Input placeholder="Confirm new password" type="text" {...field} />
+                                        <Input placeholder="Confirm new password" type="password" {...field} />
                                     </FormControl>
                                     <FormMessage />
                                 </FormItem>
@@ -158,7 +165,7 @@ const editUserSchema = z.object({
 type EditUserValues = z.infer<typeof editUserSchema>;
 
 interface EditUserModalProps {
-    user: User | null;
+    user: TenantUser | null;
     open: boolean;
     onOpenChange: (open: boolean) => void;
 }
@@ -170,12 +177,12 @@ function EditUserModal({ user, open, onOpenChange }: EditUserModalProps) {
         values: {
             name: user?.name || "",
             email: user?.email || "",
-            role: (user?.role as any) || "STAFF",
+            role: user?.role === "OWNER" ? "ADMIN" : (user?.role ?? "STAFF"),
         },
     });
 
     const onSubmit = async (data: EditUserValues) => {
-        if (!user) return;
+        if (!user || user.role === "OWNER") return;
         try {
             await apiFetch(`/api/users/${user.id}`, {
                 method: "PUT",
@@ -272,15 +279,14 @@ function EditUserModal({ user, open, onOpenChange }: EditUserModalProps) {
 // --- Staff List ---
 
 interface StaffListProps {
-    staff: User[];
+    staff: TenantUser[];
     currentUserId?: string;
 }
 
 export function StaffList({ staff, currentUserId }: StaffListProps) {
     const router = useRouter();
-    const [showPasswords, setShowPasswords] = useState<{ [key: string]: boolean }>({});
     const [resetTarget, setResetTarget] = useState<{ id: string; name: string } | null>(null);
-    const [editTarget, setEditTarget] = useState<User | null>(null);
+    const [editTarget, setEditTarget] = useState<TenantUser | null>(null);
     const [searchQuery, setSearchQuery] = useState("");
 
     const filteredStaff = useMemo(() => {
@@ -295,11 +301,7 @@ export function StaffList({ staff, currentUserId }: StaffListProps) {
 
     const hasActiveFilter = searchQuery.trim() !== "";
 
-    const togglePassword = (id: string) => {
-        setShowPasswords(prev => ({ ...prev, [id]: !prev[id] }));
-    };
-
-    const handleToggleStatus = async (user: User) => {
+    const handleToggleStatus = async (user: TenantUser) => {
         try {
             await apiFetch(`/api/users/${user.id}`, {
                 method: "PUT",
@@ -307,7 +309,7 @@ export function StaffList({ staff, currentUserId }: StaffListProps) {
             });
             toast.success(`User ${user.isActive ? 'deactivated' : 'activated'} successfully`);
             router.refresh();
-        } catch (error) {
+        } catch {
             toast.error("Failed to update status");
         }
     };
@@ -318,7 +320,7 @@ export function StaffList({ staff, currentUserId }: StaffListProps) {
                 await apiFetch(`/api/users/${id}`, { method: 'DELETE' });
                 toast.success("User deleted successfully");
                 router.refresh();
-            } catch (error) {
+            } catch {
                 toast.error("Failed to delete user");
             }
         }
@@ -374,14 +376,13 @@ export function StaffList({ staff, currentUserId }: StaffListProps) {
                                 <TableHead className="font-semibold text-slate-700">Role</TableHead>
                                 <TableHead className="font-semibold text-slate-700">Email</TableHead>
                                 <TableHead className="font-semibold text-slate-700">Status</TableHead>
-                                <TableHead className="font-semibold text-slate-700">Password</TableHead>
                                 <TableHead className="font-semibold text-slate-700 text-right">Actions</TableHead>
                             </TableRow>
                         </TableHeader>
                         <TableBody>
                             {filteredStaff.length === 0 ? (
                                 <TableRow>
-                                    <TableCell colSpan={6} className="text-center py-10 text-slate-500">
+                                    <TableCell colSpan={5} className="text-center py-10 text-slate-500">
                                         {hasActiveFilter ? "No staff members match your search." : "No staff members found."}
                                     </TableCell>
                                 </TableRow>
@@ -390,7 +391,7 @@ export function StaffList({ staff, currentUserId }: StaffListProps) {
                                     <TableRow key={user.id} className={cn("hover:bg-slate-50 transition-colors", !user.isActive && "opacity-60 bg-slate-50/50")}>
                                         <TableCell className="font-medium text-slate-900">{user.name}</TableCell>
                                         <TableCell>
-                                            <Badge variant={user.role === "ADMIN" ? "default" : "secondary"}>
+                                            <Badge variant={user.role === "OWNER" || user.role === "ADMIN" ? "default" : "secondary"}>
                                                 {user.role}
                                             </Badge>
                                         </TableCell>
@@ -400,21 +401,6 @@ export function StaffList({ staff, currentUserId }: StaffListProps) {
                                                 {user.isActive ? "Active" : "Inactive"}
                                             </Badge>
                                         </TableCell>
-                                        <TableCell className="text-slate-600">
-                                            <div className="flex items-center gap-2">
-                                                <span className="font-mono bg-slate-100 px-2 py-0.5 rounded text-xs min-w-[80px]">
-                                                    {showPasswords[user.id] ? user.plainPassword : "••••••••"}
-                                                </span>
-                                                <Button
-                                                    variant="ghost"
-                                                    size="icon"
-                                                    className="h-7 w-7"
-                                                    onClick={() => togglePassword(user.id)}
-                                                >
-                                                    {showPasswords[user.id] ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                                                </Button>
-                                            </div>
-                                        </TableCell>
                                         <TableCell className="text-right">
                                             <div className="flex items-center justify-end gap-1">
                                                 <Button
@@ -423,7 +409,7 @@ export function StaffList({ staff, currentUserId }: StaffListProps) {
                                                     className="text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
                                                     onClick={() => handleToggleStatus(user)}
                                                     title={user.isActive ? "Deactivate User" : "Activate User"}
-                                                    disabled={user.id === currentUserId && user.isActive}
+                                                    disabled={(user.id === currentUserId && user.isActive) || user.role === "OWNER"}
                                                 >
                                                     {user.isActive ? <Power className="h-4 w-4" /> : <PowerOff className="h-4 w-4" />}
                                                 </Button>
@@ -433,6 +419,7 @@ export function StaffList({ staff, currentUserId }: StaffListProps) {
                                                     className="text-amber-600 hover:text-amber-700 hover:bg-amber-50"
                                                     onClick={() => setEditTarget(user)}
                                                     title="Edit user"
+                                                    disabled={user.role === "OWNER"}
                                                 >
                                                     <Edit className="h-4 w-4" />
                                                 </Button>
@@ -450,7 +437,7 @@ export function StaffList({ staff, currentUserId }: StaffListProps) {
                                                     size="icon"
                                                     className="text-red-600 hover:text-red-700 hover:bg-red-50 disabled:opacity-50"
                                                     onClick={() => handleDelete(user.id)}
-                                                    disabled={user.id === currentUserId}
+                                                    disabled={user.id === currentUserId || user.role === "OWNER"}
                                                 >
                                                     <Trash2 className="h-4 w-4" />
                                                 </Button>
@@ -481,3 +468,5 @@ export function StaffList({ staff, currentUserId }: StaffListProps) {
         </>
     );
 }
+
+

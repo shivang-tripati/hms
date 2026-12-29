@@ -7,12 +7,11 @@ export const authConfig = {
     },
     session: {
         strategy: "jwt",
-        maxAge: 30 * 60 * 1000, // 30 MINS
-        updateAge: 0
-
+        // NextAuth expects seconds, not milliseconds.
+        maxAge: 30 * 60, // 30 minutes
     },
     jwt: {
-        maxAge: 30 * 60 * 1000, // 30 MINS
+        maxAge: 30 * 60, // 30 minutes
     },
     callbacks: {
         authorized({ auth, request: { nextUrl } }) {
@@ -40,63 +39,8 @@ export const authConfig = {
 
             if (!isLoggedIn) return false;
 
-            // Role-based access control
-            const role = (auth.user as any)?.role;
-            const isStaff = role === "STAFF";
-
-            // Financial & Admin modules (Restricted for STAFF)
-            const restrictedPrefixes = [
-                "/billing",
-                "/bookings",
-                "/invoices",
-                "/accounting",
-                "/ledgers",
-                "/reports",
-                "/analytics",
-                "/admin/staff",
-                "/settings",
-                "/master-data/ledgers",
-                "/master-data",
-                "/holdings/new",
-                "/bookings/new",
-                "/clients/new",
-                "/advertisements/new",
-                "/ownership-contracts/new",
-                "/ownership-contracts/contracts/new",
-            ];
-
-            const restrictedApiPrefixes = [
-                "/api/invoices",
-                "/api/accounting",
-                "/api/receipts",
-                "/api/reports",
-                "/api/billing",
-                "/api/users",
-                "/api/master-data",
-                "/api/ownership-contracts",
-            ];
-
-            if (isStaff) {
-                // Check if accessing restricted page
-                const isRestrictedPage = restrictedPrefixes.some(prefix =>
-                    pathname === prefix || pathname.startsWith(prefix + "/")
-                );
-
-                if (isRestrictedPage) {
-                    return Response.redirect(new URL("/login", nextUrl));
-                }
-
-                // Check if accessing restricted API
-                if (pathname.startsWith("/api")) {
-                    const isRestrictedApi = restrictedApiPrefixes.some(prefix =>
-                        pathname === prefix || pathname.startsWith(prefix + "/")
-                    );
-                    if (isRestrictedApi) {
-                        return Response.json({ error: "Forbidden: Admin access required" }, { status: 403 });
-                    }
-                }
-            }
-
+            // Authorization is membership-scoped in pages/routes. The proxy
+            // only enforces authentication; the global User.role is not used.
             return true;
         },
     },

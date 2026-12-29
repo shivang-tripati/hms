@@ -4,7 +4,7 @@ import { apiFetch } from "@/lib/api";
 import { PageHeader } from "@/components/shared/page-header";
 import { CompleteTaskForm } from "@/components/tasks/complete-task-form";
 import { ClipboardCheck } from "lucide-react";
-import { auth } from "@/auth";
+import { requireTenantStaffPage } from "@/lib/tenancy/page";
 import { formatDate } from "@/lib/utils";
 
 interface CompleteTaskPageProps {
@@ -14,12 +14,8 @@ interface CompleteTaskPageProps {
 }
 
 export default async function CompleteTaskPage({ params }: CompleteTaskPageProps) {
-    const session = await auth();
+    const ctx = await requireTenantStaffPage();
     const { id } = await params;
-
-    if (!session || session.user.role !== "STAFF") {
-        redirect("/login");
-    }
 
     let task: any;
     try {
@@ -33,7 +29,7 @@ export default async function CompleteTaskPage({ params }: CompleteTaskPageProps
     }
 
     // Security: Ensure staff can only complete tasks assigned to them
-    if (task.assignedToId !== session.user.id) {
+    if (task.assignedToId !== ctx.userId) {
         redirect("/tasks");
     }
 

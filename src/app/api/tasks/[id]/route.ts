@@ -1,18 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { auth } from "@/auth";
+import { errorResponse, isTenantAdmin, requireActiveTenant } from "@/lib/tenancy/route";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
+import { tenantDb } from "@/lib/tenancy/repository";
+import { assertTenantReferences } from "@/lib/tenancy/relations";
+import { findTenantUser } from "@/lib/tenancy/user-admin";
 import { taskSchema } from "@/lib/validations";
 
-// ─── Locked statuses: tasks in these states cannot be edited ───
+// â”€â”€â”€ Locked statuses: tasks in these states cannot be edited â”€â”€â”€
 const LOCKED_STATUSES = ["UNDER_REVIEW", "COMPLETED"];
 
 export async function GET(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        const scoped = tenantDb(ctx);
 
         const { id } = await params;
-        const task = await prisma.task.findUnique({
+        const task = await scoped.task.findUnique({
             where: { id },
             include: {
                 holding: true,
@@ -34,10 +37,13 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
             },
         });
         if (!task) return NextResponse.json({ error: "Not found" }, { status: 404 });
+        // Phase 3H: nested holding/booking/advertisement/executions must all
+        // belong to this tenant before any field stripping or return.
+        assertTenantOwnedTree(task, ctx);
 
-        const role = session.user?.role;
+        const role = ctx.role;
 
-        // ── STAFF: strip financial info from response ──
+        // â”€â”€ STAFF: strip financial info from response â”€â”€
         if (role === "STAFF") {
             const { estimatedCost, actualCost, ...safeTask } = task as any;
 
@@ -52,6 +58,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 
         return NextResponse.json(task);
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[GET /api/tasks/[id]]", error);
         return NextResponse.json({ error: "Failed to fetch task" }, { status: 500 });
     }
@@ -59,34 +67,28 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const scoped = tenantDb(ctx);
 
-        const role = session.user?.role;
         const { id } = await params;
 
-        // ── Fetch existing task to check lock state and booking link ──
-        const existingTask = await prisma.task.findUnique({
+        // â”€â”€ Fetch existing task to check lock state â”€â”€
+        const existingTask = await scoped.task.findUnique({
             where: { id },
-            select: { status: true, bookingId: true },
+            select: { status: true },
         });
 
         if (!existingTask) {
             return NextResponse.json({ error: "Task not found" }, { status: 404 });
         }
 
-        // ── LOCK CHECK: block edits on UNDER_REVIEW / COMPLETED tasks ──
+        // â”€â”€ LOCK CHECK: block edits on UNDER_REVIEW / COMPLETED tasks â”€â”€
         if (LOCKED_STATUSES.includes(existingTask.status)) {
             return NextResponse.json(
                 { error: `Task is locked (status: ${existingTask.status}). Editing is not allowed.` },
-                { status: 403 }
-            );
-        }
-
-        // ── STAFF: cannot edit booking-linked tasks ──
-        if (role === "STAFF" && existingTask.bookingId) {
-            return NextResponse.json(
-                { error: "Staff cannot edit booking-linked tasks." },
                 { status: 403 }
             );
         }
@@ -100,13 +102,23 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
         // For MOUNTING, auto-derive holdingId from the booking
         let derivedHoldingId = holdingId || null;
         if (parsed.taskType === "MOUNTING" && bookingId) {
-            const booking = await prisma.booking.findUnique({
+            const booking = await scoped.booking.findUnique({
                 where: { id: bookingId },
                 select: { holdingId: true },
             });
-            if (booking) {
-                derivedHoldingId = booking.holdingId;
+            if (!booking) {
+                return NextResponse.json({ error: "Booking not found" }, { status: 400 });
             }
+            derivedHoldingId = booking.holdingId;
+        }
+
+        await assertTenantReferences(ctx, [
+            ...(derivedHoldingId ? [{ model: "holding", id: derivedHoldingId, label: "Holding" }] : []),
+            ...(bookingId ? [{ model: "booking", id: bookingId, label: "Booking" }] : []),
+            ...(advertisementId ? [{ model: "advertisement", id: advertisementId, label: "Advertisement" }] : []),
+        ], scoped);
+        if (assignedTo && !(await findTenantUser(assignedTo, ctx.organizationId))) {
+            return NextResponse.json({ error: "Assigned user not found" }, { status: 400 });
         }
 
         // For RELOCATION or INSTALLATION, embed proposed new location into notes if provided
@@ -117,7 +129,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
             notesWithLocation = otherData.notes ? `${otherData.notes}\n${locationNote}` : locationNote;
         }
 
-        const task = await prisma.task.update({
+        const task = await scoped.task.update({
             where: { id },
             data: {
                 ...otherData,
@@ -132,28 +144,32 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
         return NextResponse.json(task);
     } catch (error: any) {
-        console.error("[PUT /api/tasks/[id]]", error);
         if (error?.name === "ZodError") {
             return NextResponse.json({ error: error.errors }, { status: 400 });
         }
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
+        console.error("[PUT /api/tasks/[id]]", error);
         return NextResponse.json({ error: "Failed to update task" }, { status: 500 });
     }
 }
 
 export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
     try {
-        const session = await auth();
-        if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-        // Only ADMIN can delete
-        if (session.user?.role !== "ADMIN") {
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
             return NextResponse.json({ error: "Forbidden" }, { status: 403 });
         }
+        const scoped = tenantDb(ctx);
+
+        // Only ADMIN can delete
 
         const { id } = await params;
-        await prisma.task.delete({ where: { id } });
+        await scoped.task.delete({ where: { id } });
         return new NextResponse(null, { status: 204 });
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status !== 500) return handled;
         console.error("[DELETE /api/tasks/[id]]", error);
         return NextResponse.json({ error: "Failed to delete task" }, { status: 500 });
     }

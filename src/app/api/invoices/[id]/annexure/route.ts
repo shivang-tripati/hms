@@ -1,5 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
+import {
+    assertBelongsToTenant,
+    errorResponse,
+    isTenantAdmin,
+    requireActiveTenant,
+} from "@/lib/tenancy/route";
+import { tenantDb } from "@/lib/tenancy/repository";
+import { assertTenantOwnedTree } from "@/lib/tenancy/nested";
 import {
     extractHoldingCodeFromLineDescription,
     formatAnnexureDate,
@@ -45,9 +52,13 @@ export async function GET(
     { params }: { params: Promise<{ id: string }> },
 ) {
     try {
+        const ctx = await requireActiveTenant();
+        if (!isTenantAdmin(ctx)) {
+            return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
         const { id } = await params;
 
-        const invoice = await prisma.invoice.findUnique({
+        const invoice = await tenantDb(ctx).invoice.findUnique({
             where: { id },
             include: {
                 client: true,
@@ -68,24 +79,28 @@ export async function GET(
             },
         });
 
-        if (!invoice) {
-            return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
-        }
+        // Phase 3B Slice 0A: previously unauthenticated. A guessed id from
+        // another tenant returns 404, never its contents.
+        const owned = assertBelongsToTenant(invoice, ctx, "Invoice");
+        // Phase 3J Step 2: client/booking/items are tenant-owned nested
+        // relations and are NOT filtered by the root predicate.
+        assertTenantOwnedTree(owned, ctx);
 
-        const settings = await prisma.companySettings.findFirst();
+        const scoped = tenantDb(ctx);
+        const settings = await scoped.companySettings.findFirst();
 
-        const explicitBookingIds = invoice.items
+        const explicitBookingIds = owned.items
             .map((item) => item.bookingId)
             .filter((bookingId): bookingId is string => Boolean(bookingId));
 
-        const inferredHoldingCodes = invoice.items
+        const inferredHoldingCodes = owned.items
             .map((item) => extractHoldingCodeFromLineDescription(item.description))
             .filter((code): code is string => Boolean(code));
 
         const inferredBookings = inferredHoldingCodes.length
-            ? await prisma.booking.findMany({
+            ? await scoped.booking.findMany({
                 where: {
-                    clientId: invoice.clientId,
+                    clientId: owned.clientId,
                     holding: {
                         code: {
                             in: inferredHoldingCodes,
@@ -99,9 +114,9 @@ export async function GET(
             })
             : [];
 
-        const bookingIds = [...new Set([invoice.bookingId, ...explicitBookingIds, ...inferredBookings.map((b) => b.id)])];
+        const bookingIds = [...new Set([owned.bookingId, ...explicitBookingIds, ...inferredBookings.map((b) => b.id)])];
 
-        const bookings = await prisma.booking.findMany({
+        const bookings = await scoped.booking.findMany({
             where: { id: { in: bookingIds } },
             include: {
                 client: true,
@@ -110,7 +125,7 @@ export async function GET(
             orderBy: { bookingNumber: "asc" },
         });
 
-        const tasks = await prisma.task.findMany({
+        const tasks = await scoped.task.findMany({
             where: {
                 bookingId: { in: bookingIds },
                 status: "COMPLETED",
@@ -163,8 +178,8 @@ export async function GET(
                 clientName: booking.client.name,
                 holdingNo: booking.holding.code,
                 holdingName: booking.holding.name,
-                invoiceId: invoice.id,
-                invoiceNumber: invoice.invoiceNumber,
+                invoiceId: owned.id,
+                invoiceNumber: owned.invoiceNumber,
                 billingPeriod: `${formatAnnexureDate(booking.startDate)} to ${formatAnnexureDate(booking.endDate)}`,
                 activities,
                 summary,
@@ -180,6 +195,8 @@ export async function GET(
 
         return NextResponse.json(response);
     } catch (error) {
+        const handled = errorResponse(error);
+        if (handled.status < 500) return handled;
         console.error("[GET /api/invoices/[id]/annexure]", error);
         return NextResponse.json(
             { error: "Failed to fetch invoice annexure" },
